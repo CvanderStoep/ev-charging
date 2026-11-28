@@ -3,8 +3,9 @@
 Eigen laadalgoritme voor de Zaptec Go: **eerst laden op zonne-overschot, de rest in de goedkoopste uren vóór
 vertrek**. De container beslist; Home Assistant voert uit.
 
-Status: **fase 2** — container met droge modus (`DRY_RUN=true`, standaard). Er wordt dan niets naar de laadpaal
-gestuurd. Draait nog niet op de Pi. Lokale git-repo zonder remote.
+Status: **fase 3** — draait sinds 2026-11-28 op de Pi (`~/ev-charging`) in droge modus (`DRY_RUN=true`,
+`HA_WRITE=true`): er wordt niets naar de laadpaal gestuurd; beslissingen staan in InfluxDB en in
+`sensor.ev_charging`. Het slimme laden van Zaptec doet intussen het echte werk (vergelijkingsbasis).
 
 ## Uitgangspunten
 
