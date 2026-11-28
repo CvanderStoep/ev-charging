@@ -36,7 +36,9 @@ uv run pytest
 
 ## Backtest
 
-Vergelijkt per nacht *direct laden*, *wat Zaptec deed* en *ons plan* voor dezelfde kWh, op marktprijs.
+Vergelijkt per laadsessie *direct laden*, *wat Zaptec deed* en *ons plan* voor dezelfde kWh, op marktprijs.
+Een sessie is een reeks laadminuten zonder pauze van `--gap` uur of langer (standaard 6); pauzes waarin Zaptec op
+een goedkoper uur wacht horen er dus bij, en een sessie mag over middag of middernacht lopen.
 Draai hem op de **Mac-kopie** van InfluxDB (zie `monitoring/restore-influx-on-mac.command`), niet op de Pi.
 
 `.env` (niet in git):
@@ -53,6 +55,8 @@ uv run python backtest.py --days 60                 # standaard venster 17:00-07
 uv run python backtest.py --plug-in 18 --departure 8 --csv backtest.csv
 ```
 
-Beperking: aansluit- en vertrektijd staan niet in InfluxDB; het venster is een aanname (ruimer dan werkelijk
-geeft ons algoritme een te gunstig beeld). Exporteer later `sensor.marielle_van_ooi_charger_mode` vanuit HA voor
+Beperking: aansluit- en vertrektijd staan niet in InfluxDB; het venster is een aanname (`assumed_window`):
+laden dat 's avonds of 's nachts begint → aangesloten om `--plug-in` (17:00); laden dat overdag begint → aangesloten
+op dat moment; vertrek om `--departure` (07:00) of later als het laden langer doorliep. Een te ruim venster geeft
+ons algoritme een te gunstig beeld. Exporteer later `sensor.marielle_van_ooi_charger_mode` vanuit HA voor
 echte sessies.

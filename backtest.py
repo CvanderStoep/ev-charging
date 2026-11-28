@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Backtest: het eigen algoritme naast de echte (Zaptec-)laadsessies uit InfluxDB.
 
-Per nacht drie kostenposten, voor dezelfde hoeveelheid kWh:
+Per laadsessie drie kostenposten, voor dezelfde hoeveelheid kWh:
   direct  = meteen laden vanaf het aansluiten (de 'domme' basis)
   zaptec  = wat er werkelijk gebeurde (het slimme laden van Zaptec)
   ons     = ev_charging.planner.make_plan
 
 Kosten zijn op marktprijs incl. btw (EnergyZero). Energiebelasting is per kWh gelijk en valt in het verschil weg.
 
-Beperking: het tijdstip van aansluiten en vertrekken staat niet in InfluxDB. Het venster is daarom
-[min(eerste laadminuut, --plug-in), max(laatste laadminuut, --departure)], dus mogelijk ruimer dan in werkelijkheid.
+Een sessie is een reeks laadminuten zonder pauze van --gap uur of langer (standaard 6), dus ook als hij over
+middag of middernacht heen loopt.
+
+Beperking: het tijdstip van aansluiten en vertrekken staat niet in InfluxDB; zie assumed_window(). Het
+aangenomen venster kan ruimer zijn dan in werkelijkheid, en dan ziet ons plan er te gunstig uit.
 
 Standaard op de Mac-kopie van InfluxDB (localhost); niet op de Pi draaien (zware query's).
 
@@ -21,7 +24,7 @@ import argparse
 import os
 import sys
 import warnings
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 
 import pandas as pd
 from influxdb_client import InfluxDBClient
@@ -86,23 +89,70 @@ def cost_direct(start, energy_kwh: float, power_kw: float, prices: pd.Series) ->
     return cost
 
 
-def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure_hour: int) -> pd.DataFrame:
+def split_sessions(power_w: pd.Series, gap_hours: float) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """(eerste, laatste) laadminuut per sessie. Een pauze korter dan gap_hours (bijv. Zaptec dat op een goedkoper
+    uur wacht) hoort bij dezelfde sessie; een langere pauze begint een nieuwe."""
+    charging = power_w[power_w.fillna(0) > CHARGING_W].index
+    if charging.empty:
+        return []
+    out, start, prev = [], charging[0], charging[0]
+    for t in charging[1:]:
+        if t - prev >= pd.Timedelta(hours=gap_hours):
+            out.append((start, prev))
+            start = t
+        prev = t
+    out.append((start, prev))
+    return out
+
+
+def assumed_window(first, last, prev_end, plug_in_hour: int, departure_hour: int):
+    """Aangenomen aansluit- en vertrektijd (lokaal); de echte staan niet in InfluxDB.
+
+    - Begint het laden na plug_in_hour, of 's nachts vóór departure_hour: aangesloten om plug_in_hour
+      (die dag resp. de dag ervoor), Zaptec heeft dan gewacht.
+    - Begint het overdag: aangesloten op het moment dat het laden begon.
+    - Nooit vóór het einde van de vorige sessie.
+    - Vertrek: het eerstvolgende departure_hour na aansluiten, of later als het laden langer doorliep.
+    """
+    day = first.date()
+    if first.hour >= plug_in_hour:
+        plug_in = at_local(day, plug_in_hour)
+    elif first.hour < departure_hour:
+        plug_in = at_local(day - timedelta(days=1), plug_in_hour)
+    else:
+        plug_in = first
+    if prev_end is not None:
+        plug_in = max(plug_in, prev_end)
+    plug_in = min(plug_in, first)
+
+    departure = at_local(plug_in.date(), departure_hour)
+    if departure <= plug_in:
+        departure = at_local(plug_in.date() + timedelta(days=1), departure_hour)
+    departure = max(departure, last + pd.Timedelta(minutes=1))
+    return plug_in, departure
+
+
+def at_local(day, hour: int) -> pd.Timestamp:
+    """Kloktijd 'hour' op 'day' in Nederland, ook op dagen met een zomer-/wintertijdwissel."""
+    return pd.Timestamp(datetime.combine(day, time(hour))).tz_localize(
+        TZ, ambiguous=True, nonexistent="shift_forward")
+
+
+def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure_hour: int,
+             gap_hours: float = 6.0) -> pd.DataFrame:
     local = power_w.tz_convert(TZ)
     rows = []
-    # een 'nacht' loopt van 12:00 tot 12:00 de volgende dag
-    first_day = (local.index.min() - pd.Timedelta(hours=12)).normalize()
-    last_day = (local.index.max() - pd.Timedelta(hours=12)).normalize()
-    for day in pd.date_range(first_day, last_day, freq="D"):
-        lo, hi = day + pd.Timedelta(hours=12), day + pd.Timedelta(hours=36)
-        night = local[(local.index >= lo) & (local.index < hi)].fillna(0)
-        charging = night[night > CHARGING_W]
-        kwh_minute = night.clip(lower=0) / 1000 / 60
+    prev_end = None
+    for first, last in split_sessions(local, gap_hours):
+        part = local[(local.index >= first) & (local.index <= last)].fillna(0)
+        charging = part[part > CHARGING_W]
+        kwh_minute = part.clip(lower=0) / 1000 / 60
         energy = kwh_minute.sum()
-        if charging.empty or energy < MIN_SESSION_KWH:
+        plug_in, departure = assumed_window(first, last, prev_end, plug_in_hour, departure_hour)
+        prev_end = last + pd.Timedelta(minutes=1)
+        if energy < MIN_SESSION_KWH:
             continue
 
-        plug_in = min(charging.index.min(), day + pd.Timedelta(hours=plug_in_hour))
-        departure = max(charging.index.max() + pd.Timedelta(minutes=1), day + pd.Timedelta(hours=24 + departure_hour))
         power_kw = charging.quantile(0.95) / 1000
 
         price_per_minute = prices.reindex(kwh_minute.index.tz_convert("UTC").floor("h")).to_numpy()
@@ -116,10 +166,11 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
         ours = plan.expected_cost_eur if plan.expected_cost_eur is not None else float("nan")
 
         rows.append({
-            "nacht": day.date(),
+            "aangesloten": f"{plug_in:%d-%m %H:%M}",
+            "vertrek": f"{departure:%d-%m %H:%M}",
+            "laden": f"{first:%d-%m %H:%M}-{last + pd.Timedelta(minutes=1):%H:%M}",
             "kWh": energy,
             "kW": power_kw,
-            "venster": f"{plug_in:%H:%M}-{departure:%H:%M}",
             "direct": cost_direct(plug_in_utc, energy, power_kw, prices),
             "zaptec": actual,
             "ons": ours,
@@ -133,6 +184,8 @@ def main() -> int:
     ap.add_argument("--days", type=int, default=60)
     ap.add_argument("--plug-in", type=int, default=17, help="aangenomen aansluituur (lokaal), standaard 17")
     ap.add_argument("--departure", type=int, default=7, help="aangenomen vertrekuur (lokaal), standaard 7")
+    ap.add_argument("--gap", type=float, default=6.0,
+                    help="pauze (uren) waarna een nieuwe sessie begint, standaard 6")
     ap.add_argument("--csv", help="schrijf de tabel ook naar dit CSV-bestand")
     ap.add_argument("--allow-pi", action="store_true", help="toch tegen de InfluxDB op de Pi draaien")
     args = ap.parse_args()
@@ -154,7 +207,7 @@ def main() -> int:
         print(f"Geen data: {len(power)} laadpunten, {len(prices)} prijzen.")
         return 1
 
-    df = sessions(power, prices, args.plug_in, args.departure)
+    df = sessions(power, prices, args.plug_in, args.departure, args.gap)
     if df.empty:
         print("Geen laadsessies gevonden.")
         return 1
@@ -162,7 +215,7 @@ def main() -> int:
     pd.set_option("display.width", 160)
     print(df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
     ok = df.dropna(subset=["zaptec", "ons", "direct"])
-    print(f"\n{len(df)} nachten, {len(ok)} met volledige prijzen, {ok['kWh'].sum():.1f} kWh")
+    print(f"\n{len(df)} sessies, {len(ok)} met volledige prijzen, {ok['kWh'].sum():.1f} kWh")
     print(f"totaal  direct: EUR {ok['direct'].sum():.2f}   zaptec: EUR {ok['zaptec'].sum():.2f}   ons: EUR {ok['ons'].sum():.2f}")
     print(f"ons t.o.v. zaptec: EUR {ok['ons'].sum() - ok['zaptec'].sum():+.2f}   "
           f"ons t.o.v. direct: EUR {ok['ons'].sum() - ok['direct'].sum():+.2f}")
