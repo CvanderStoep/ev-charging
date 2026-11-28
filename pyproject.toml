@@ -6,12 +6,12 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "influxdb-client>=1.50.0",
-    "pandas>=3.1.1",
     "python-dotenv>=1.2.4",
 ]
 
 [dependency-groups]
 dev = [
+    "pandas>=3.1.1",  # alleen voor backtest.py
     "pytest>=8",
 ]
 

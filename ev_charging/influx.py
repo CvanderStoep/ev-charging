@@ -1,0 +1,65 @@
+"""Beslissingen en plan naar InfluxDB, voor Grafana."""
+from __future__ import annotations
+
+from influxdb_client import InfluxDBClient, Point, WritePrecision
+from influxdb_client.client.write_api import SYNCHRONOUS
+
+from .controller import Decision, Inputs
+
+MEASUREMENT = "ev_charging"
+MEASUREMENT_PLAN = "ev_charging_plan"
+SOURCE = "ev-charging"
+
+
+def decision_point(inp: Inputs, dec: Decision, dry_run: bool) -> Point:
+    p = (Point(MEASUREMENT).tag("source", SOURCE).time(inp.now, WritePrecision.S)
+         .field("mode", inp.mode)
+         .field("charger_mode", inp.charger_mode or "unknown")
+         .field("reason", dec.reason)
+         .field("dry_run", dry_run)
+         .field("send", dec.send)
+         .field("needed_kwh", float(inp.needed_kwh))
+         .field("session_kwh", float(inp.session_kwh))
+         .field("remaining_kwh", float(dec.remaining_kwh))
+         .field("charge_power_kw", float(inp.charge_power_kw)))
+    if dec.current_a is not None:
+        p = p.field("current_a", int(dec.current_a))
+    if dec.wanted_a is not None:
+        p = p.field("wanted_a", int(dec.wanted_a))
+    if inp.avg_available_w is not None:
+        p = p.field("available_w", float(inp.avg_available_w))
+    if dec.solar_a is not None:
+        p = p.field("solar_a", float(dec.solar_a))
+    if dec.plan is not None and dec.plan.expected_cost_eur is not None:
+        p = p.field("expected_cost_eur", float(dec.plan.expected_cost_eur))
+    return p
+
+
+def plan_points(dec: Decision) -> list[Point]:
+    """Per slot het geplande vermogen. Elke beslissing overschrijft dezelfde tijdstippen, dus Grafana toont het laatste plan."""
+    if dec.plan is None:
+        return []
+    out = []
+    for s in dec.plan.slots:
+        hours = (s.end - s.start).total_seconds() / 3600
+        p = (Point(MEASUREMENT_PLAN).tag("source", SOURCE).time(s.start, WritePrecision.S)
+             .field("planned_kwh", float(s.kwh))
+             .field("planned_kw", float(s.kwh / hours) if hours > 0 else 0.0)
+             .field("charge", bool(s.charge)))
+        if s.price is not None:
+            p = p.field("price", float(s.price))
+        out.append(p)
+    return out
+
+
+class InfluxWriter:
+    def __init__(self, url: str, token: str, org: str, bucket: str):
+        self.client = InfluxDBClient(url=url, token=token, org=org, timeout=15_000)
+        self.write_api = self.client.write_api(write_options=SYNCHRONOUS)
+        self.bucket, self.org = bucket, org
+
+    def write(self, inp: Inputs, dec: Decision, dry_run: bool) -> None:
+        self.write_api.write(self.bucket, self.org, [decision_point(inp, dec, dry_run), *plan_points(dec)])
+
+    def close(self) -> None:
+        self.client.close()

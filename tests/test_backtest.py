@@ -100,3 +100,11 @@ def test_cost_direct_missing_price_is_nan():
     _, prices = make_data()
     start = ts("2026-11-29 11:00").tz_convert("UTC")
     assert pd.isna(cost_direct(start, 4.0, 2.0, prices))
+
+
+def test_window_with_departure_17_daytime_start_is_plug_in():
+    # met vertrek 17:00 blijft laden dat overdag begint 'aangesloten op dat moment'
+    plug_in, dep = assumed_window(ts("2026-11-20 10:00"), ts("2026-11-20 14:00"), None, 17, 17)
+    assert (plug_in, dep) == (ts("2026-11-20 10:00"), ts("2026-11-20 17:00"))
+    plug_in, dep = assumed_window(ts("2026-11-21 02:00"), ts("2026-11-21 05:00"), None, 17, 17)
+    assert (plug_in, dep) == (ts("2026-11-20 17:00"), ts("2026-11-21 17:00"))

@@ -105,10 +105,10 @@ def split_sessions(power_w: pd.Series, gap_hours: float) -> list[tuple[pd.Timest
     return out
 
 
-def assumed_window(first, last, prev_end, plug_in_hour: int, departure_hour: int):
+def assumed_window(first, last, prev_end, plug_in_hour: int, departure_hour: int, night_end_hour: int = 7):
     """Aangenomen aansluit- en vertrektijd (lokaal); de echte staan niet in InfluxDB.
 
-    - Begint het laden na plug_in_hour, of 's nachts vóór departure_hour: aangesloten om plug_in_hour
+    - Begint het laden na plug_in_hour, of 's nachts vóór night_end_hour: aangesloten om plug_in_hour
       (die dag resp. de dag ervoor), Zaptec heeft dan gewacht.
     - Begint het overdag: aangesloten op het moment dat het laden begon.
     - Nooit vóór het einde van de vorige sessie.
@@ -117,7 +117,7 @@ def assumed_window(first, last, prev_end, plug_in_hour: int, departure_hour: int
     day = first.date()
     if first.hour >= plug_in_hour:
         plug_in = at_local(day, plug_in_hour)
-    elif first.hour < departure_hour:
+    elif first.hour < night_end_hour:
         plug_in = at_local(day - timedelta(days=1), plug_in_hour)
     else:
         plug_in = first
@@ -183,7 +183,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=int, default=60)
     ap.add_argument("--plug-in", type=int, default=17, help="aangenomen aansluituur (lokaal), standaard 17")
-    ap.add_argument("--departure", type=int, default=7, help="aangenomen vertrekuur (lokaal), standaard 7")
+    ap.add_argument("--departure", type=int, default=17, help="aangenomen vertrekuur (lokaal), standaard 17")
     ap.add_argument("--gap", type=float, default=6.0,
                     help="pauze (uren) waarna een nieuwe sessie begint, standaard 6")
     ap.add_argument("--csv", help="schrijf de tabel ook naar dit CSV-bestand")
