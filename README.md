@@ -56,6 +56,9 @@ prijzen, intern in UTC.
 - `ev_charging` (tag `source: ev-charging`): per beslissing modus, laadstatus, reden, gewenste/gezette stroom,
   overschot, resterende kWh, `dry_run`.
 - `ev_charging_plan`: gepland vermogen per slot (elke beslissing overschrijft het plan).
+- `energy_prices` (tag `source: energyzero`): de uurprijzen van vandaag en (vanaf ~13:00) morgen, bij elke nieuwe
+  ophaling, ook als de auto niet aangesloten is. Marktprijs incl. btw, excl. energiebelasting. Gebruikt door het
+  Grafana-dashboard Thuisbatterij.
 
 ## Instellingen (`.env`, niet in git)
 

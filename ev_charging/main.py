@@ -86,6 +86,7 @@ class Runner:
         self.session = Session()
         self.prev_charger_mode: str | None = None
         self.last_decision: float | None = None
+        self.prices_written = 0  # PriceCache.version die al naar InfluxDB is geschreven
 
     def tick(self, now: datetime, force_decide: bool = False) -> Decision | None:
         states = self.ha.get_states(C.SAMPLE_ENTITIES)
@@ -108,6 +109,7 @@ class Runner:
         self.last_decision = time.monotonic()
 
         inp = read_inputs(states, self.cfg, now, self.window, self.session, self.prices.get(now))
+        self._write_prices()
         dec, self.state = decide(inp, self.state, self.cfg)
         log.info(("[DRY RUN] " if self.cfg.dry_run else "") + describe(inp, dec))
 
@@ -125,6 +127,18 @@ class Runner:
         if self.cfg.ha_write:
             self._publish(inp, dec)
         return dec
+
+    def _write_prices(self) -> None:
+        """Nieuw opgehaalde uurprijzen naar InfluxDB (measurement energy_prices), los van de laadsessie."""
+        if self.writer is None or self.prices.version == self.prices_written:
+            return
+        try:
+            self.writer.write_prices(self.prices.slots)
+            self.prices_written = self.prices.version
+            log.info("%d uurprijzen naar InfluxDB geschreven (t/m %s)", len(self.prices.slots),
+                     self.prices.slots[-1].end.astimezone(C_AMS).strftime("%d-%m %H:%M") if self.prices.slots else "-")
+        except Exception as e:  # logging mag het sturen nooit blokkeren
+            log.warning("prijzen naar InfluxDB mislukt: %s", e)
 
     def _publish(self, inp: Inputs, dec: Decision) -> None:
         upcoming = [s for s in (dec.plan.slots if dec.plan else ()) if s.charge]

@@ -79,3 +79,47 @@ def test_measured_power_is_used_for_planning():
     r = Runner(Config(), ha)
     r.tick(NOW, force_decide=True)
     assert r.session.max_power_kw == 3.5
+
+
+# --- uurprijzen naar InfluxDB (measurement energy_prices) --------------------------------------------
+
+PRICE_RESPONSE = {"prices": [
+    {"price": 0.27, "start": "2026-11-28 19:00:00+00:00", "end": "2026-11-28 20:00:00+00:00", "timestamp": "2026-11-28 19:00:00+00:00"},
+    {"price": 0.24, "start": "2026-11-28 20:00:00+00:00", "end": "2026-11-28 21:00:00+00:00", "timestamp": "2026-11-28 20:00:00+00:00"},
+]}
+
+
+class PricedHA(FakeHA):
+    def call_service(self, domain, service, data, return_response=False):
+        self.services.append((domain, service, data))
+        if (domain, service) == ("energyzero", "get_energy_prices"):
+            return PRICE_RESPONSE
+        return None
+
+
+class FakeWriter:
+    def __init__(self):
+        self.prices, self.decisions = [], 0
+
+    def write(self, inp, dec, dry_run):
+        self.decisions += 1
+
+    def write_prices(self, slots):
+        self.prices.append([(s.start.isoformat(), s.price) for s in slots])
+
+
+def test_prices_written_once_per_fetch_even_without_car():
+    ha = PricedHA({**STATES, C.CHARGER_MODE: "disconnected"})
+    w = FakeWriter()
+    r = Runner(Config(), ha, writer=w)
+    r.tick(NOW, force_decide=True)
+    r.tick(NOW, force_decide=True)  # uit de cache: niet opnieuw schrijven
+    assert w.prices == [[("2026-11-28T19:00:00+00:00", 0.27), ("2026-11-28T20:00:00+00:00", 0.24)]]
+
+
+def test_price_points_shape():
+    from ev_charging.influx import MEASUREMENT_PRICES, price_points
+    from ev_charging.prices import parse_energyzero
+    pts = price_points(parse_energyzero(PRICE_RESPONSE))
+    lp = [p.to_line_protocol() for p in pts]
+    assert len(lp) == 2 and all(l.startswith(MEASUREMENT_PRICES + ",source=energyzero price=") for l in lp)

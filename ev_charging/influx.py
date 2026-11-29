@@ -8,6 +8,7 @@ from .controller import Decision, Inputs
 
 MEASUREMENT = "ev_charging"
 MEASUREMENT_PLAN = "ev_charging_plan"
+MEASUREMENT_PRICES = "energy_prices"  # uurprijzen vandaag/morgen, ook voor andere dashboards (thuisbatterij)
 SOURCE = "ev-charging"
 
 
@@ -52,6 +53,13 @@ def plan_points(dec: Decision) -> list[Point]:
     return out
 
 
+def price_points(slots) -> list[Point]:
+    """Uurprijzen (EnergyZero, marktprijs incl. btw, excl. energiebelasting) op het begin van elk uur.
+    Steeds dezelfde tijdstippen, dus opnieuw schrijven overschrijft alleen."""
+    return [Point(MEASUREMENT_PRICES).tag("source", "energyzero").time(s.start, WritePrecision.S)
+            .field("price", float(s.price)) for s in slots]
+
+
 class InfluxWriter:
     def __init__(self, url: str, token: str, org: str, bucket: str):
         self.client = InfluxDBClient(url=url, token=token, org=org, timeout=15_000)
@@ -60,6 +68,10 @@ class InfluxWriter:
 
     def write(self, inp: Inputs, dec: Decision, dry_run: bool) -> None:
         self.write_api.write(self.bucket, self.org, [decision_point(inp, dec, dry_run), *plan_points(dec)])
+
+    def write_prices(self, slots) -> None:
+        if slots:
+            self.write_api.write(self.bucket, self.org, price_points(slots))
 
     def close(self) -> None:
         self.client.close()

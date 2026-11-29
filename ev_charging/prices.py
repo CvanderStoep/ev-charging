@@ -36,6 +36,7 @@ class PriceCache:
         self.slots: list[PriceSlot] = []
         self.fetched_at: datetime | None = None
         self._entry_id: str | None = None
+        self.version = 0  # telt op bij elke geslaagde ophaling (main.py schrijft de prijzen dan naar InfluxDB)
 
     def _has_tomorrow(self, now: datetime) -> bool:
         tomorrow = (now.astimezone(AMS) + timedelta(days=1)).date()
@@ -78,6 +79,7 @@ class PriceCache:
                     raise
                 slots = self._fetch(start, end_today)
             self.slots, self.fetched_at = slots, now
+            self.version += 1
         except HAError as e:
             # oude prijzen houden; de planner valt terug op 'geen prijzen' als ze verlopen zijn
             log.warning("prijzen ophalen mislukt: %s", e)
