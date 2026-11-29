@@ -6,6 +6,7 @@ import pytest
 
 from ev_charging.config import Config
 from ev_charging.controller import (
+    R_BRIDGE,
     R_DIRECT,
     R_FULL,
     R_HOLD,
@@ -203,3 +204,44 @@ def test_unplug_forgets_session_state():
 def test_both_connected_states_are_controlled(cm):
     dec, _ = decide(inputs(charger_mode=cm), State(), CFG)
     assert dec.current_a == 0
+
+
+# --- doorladen tot het volgende laaduur (geen aan/uit rond het hele uur) -------------------------------
+
+# 29-11 03:00 t/m 17:00: uur 03 kost 0.25, 04-06 0.10, daarna 0.30
+NIGHT_PRICES = hourly(local(2026, 11, 29, 3), [0.25] + [0.10] * 3 + [0.30] * 10)
+
+
+def night(now, **kw):
+    return inputs(now=now, prices=NIGHT_PRICES, needed_kwh=4.4, charge_power_kw=2.2,
+                  departure=local(2026, 11, 29, 17), charger_mode="connected_charging", **kw)
+
+
+def test_bridges_short_gap_before_next_planned_hour():
+    # 03:52: de rest van uur 03 is niet nodig (04-05 zijn goedkoper), maar 04:00 begint over 8 minuten
+    st = State(current_a=16, last_switch=local(2026, 11, 29, 2), last_adjust=local(2026, 11, 29, 2), last_mode="slim")
+    dec, st2 = decide(night(local(2026, 11, 29, 3, 52)), st, CFG)
+    assert (dec.current_a, dec.send, dec.reason) == (16, False, R_BRIDGE)
+    assert st2.current_a == 16
+    # en om 04:02 gewoon verder in het geplande uur, zonder wissel
+    dec, _ = decide(night(local(2026, 11, 29, 4, 2)), st2, CFG)
+    assert (dec.current_a, dec.send) == (16, False)
+
+
+def test_no_bridge_when_next_hour_is_far_away():
+    # 03:30: het volgende laaduur (04:00) is 30 minuten weg -> wel pauzeren
+    st = State(current_a=16, last_switch=local(2026, 11, 29, 2), last_adjust=local(2026, 11, 29, 2), last_mode="slim")
+    dec, _ = decide(night(local(2026, 11, 29, 3, 30)), st, CFG)
+    assert (dec.current_a, dec.send, dec.reason) == (0, True, REASON_WAIT)
+
+
+def test_no_bridge_when_not_charging():
+    st = State(current_a=0, last_switch=local(2026, 11, 29, 2), last_mode="slim")
+    dec, _ = decide(night(local(2026, 11, 29, 3, 52)), st, CFG)
+    assert (dec.current_a, dec.send, dec.reason) == (0, False, REASON_WAIT)
+
+
+def test_no_bridge_when_done():
+    st = State(current_a=16, last_switch=local(2026, 11, 29, 2), last_adjust=local(2026, 11, 29, 2), last_mode="slim")
+    dec, _ = decide(night(local(2026, 11, 29, 3, 52), session_kwh=5.0), st, CFG)
+    assert (dec.current_a, dec.reason) == (0, REASON_DONE)

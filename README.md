@@ -36,6 +36,9 @@ Elke 60 s meten, elke 5 min beslissen:
   er geen percentage is ingevuld (`SOLAR_BEYOND_NEED`), anders tot het doel-%.
 - **Hysterese**: laden ↔ pauze hoogstens 1× per 15 min (behalve bij een andere modus); zon-stroom alleen bijstellen
   bij ≥ 2 A verschil en hoogstens elke 5 min; zon stopt pas na 10 min te weinig overschot.
+- **Doorladen tot het volgende laaduur**: laadt hij al en begint het volgende geplande laaduur binnen 15 min, dan
+  pauzeert hij niet even (reden `doorladen tot volgend laaduur`). Anders zou hij aan het eind van elk uur uit- en
+  door de hysterese pas een kwartier later weer aanschakelen.
 - **Sturen**: `number.set_value` op `number.marielle_van_ooi_available_current` (0 = pauze). Bij stoppen in
   live-modus gaat hij terug naar 16 A.
 

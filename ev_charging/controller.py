@@ -22,6 +22,7 @@ R_FULL = "vol"
 R_DIRECT = "direct"
 R_SOLAR = "zon"
 R_HOLD = "hysterese"
+R_BRIDGE = "doorladen tot volgend laaduur"
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,13 @@ def decide(inp: Inputs, st: State, cfg: Config) -> tuple[Decision, State]:
             wanted, reason = min(cfg.max_current_a, max(cfg.min_current_a, a)), R_SOLAR
         else:
             wanted, reason = 0, plan.reason
+            # Niet kort pauzeren als het volgende geplande laaduur binnen de hysteresetijd begint: anders schakelt
+            # hij aan het eind van elk uur uit, mag hij door de hysterese pas een kwartier later weer aan, en is
+            # die laadtijd kwijt. Even doorladen tegen het lopende tarief is goedkoper dan dat.
+            if remaining > 0 and _on(st.current_a):
+                next_start = next((s.start for s in plan.slots if s.charge), None)
+                if next_start is not None and next_start - inp.now <= timedelta(minutes=cfg.switch_min_minutes):
+                    wanted, reason = st.current_a, R_BRIDGE
 
     # hysterese
     current = st.current_a
