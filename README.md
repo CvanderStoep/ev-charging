@@ -16,7 +16,23 @@ Status: **fase 3** — draait sinds 2026-11-28 op de Pi (`~/ev-charging`) in dro
 - Het slimme laden in de Zaptec-app moet **uit** zodra dit live stuurt; tijdens de droge modus is het juist de
   vergelijkingsbasis.
 
-## Hoe het beslist (`ev_charging/controller.py`)
+## Twee algoritmes naast elkaar
+
+ev-charging rekent elke 5 minuten **twee algoritmes** uit en logt ze allebei; alleen het actieve
+(`ACTIVE_ALGO`, standaard `a`) zou de laadpaal sturen als `DRY_RUN=false`.
+
+| | **A: zon + goedkoopste uren** (`controller.py`) | **B: 24-uursvenster** (`window_algo.py`) |
+|---|---|---|
+| Invoer | modus, vertrektijd, laadniveau nu/doel (helpers in HA) | geen (alleen de modus `uit`/`direct` telt) |
+| Idee | zon eerst, dan de goedkoopste uren tot vertrek tot 'nog nodig' op is | vanaf het inpluggen 24 uur; daarin het goedkoopste aaneengesloten blok voor 50 % van de accu (21 kWh, bij 3,5 kW 6 uur); vanaf het begin van dat blok doorladen tot de auto vol is |
+| Verschuiven | plan wordt elke 5 min opnieuw gemaakt | het blok mag verschuiven (nieuwe prijzen rond 13:00) tot het begonnen is; daarna doorladen |
+| Zon | ja | nee |
+| InfluxDB | `ev_charging`, `ev_charging_plan` zonder `algo`-tag | dezelfde measurements met tag `algo=b` (o.a. `would_kw`, `window_start`, `window_avg_price`, `plug_in`, `started`) |
+
+Het inplugmoment van B (overgang naar `connected_*`) overleeft een herstart: bij het opstarten haalt ev-charging het
+uit de eigen B-data, of anders uit de `charger_mode`-historie die HA naar InfluxDB exporteert.
+
+## Hoe algoritme A beslist (`ev_charging/controller.py`)
 
 Elke 60 s meten, elke 5 min beslissen:
 
@@ -72,6 +88,8 @@ prijzen, intern in UTC.
 | `DEFAULT_DEPARTURE` | `17:00` | als `ev_vertrek` niet bestaat |
 | `DEFAULT_KWH`, `DEFAULT_TARGET_PCT`, `DEFAULT_POWER_KW` | 15, 80, 2.2 | |
 | `SOLAR_MARGIN_W`, `SOLAR_BEYOND_NEED` | 200, `true` | |
+| `ACTIVE_ALGO` | `a` | welk algoritme stuurt als `DRY_RUN=false`: `a` of `b` |
+| `WINDOW_TARGET_PCT`, `WINDOW_HORIZON_H` | 50, 24 | algoritme B: blok voor dit % van de accu, venster in uren |
 
 ## Draaien
 
@@ -89,7 +107,8 @@ Op de Mac: alleen droge modus, `HA_WRITE=false`, en InfluxDB alleen naar de Mac-
 
 ## Backtest
 
-Vergelijkt per laadsessie *direct laden*, *wat Zaptec deed* en *ons plan* (alleen de prijsplanner, zonder zon) voor
+Vergelijkt per laadsessie *direct laden*, *wat Zaptec deed*, *algoritme A* (alleen de prijsplanner, zonder zon) en
+*algoritme B* (met de prijs per kWh) voor
 dezelfde kWh, op marktprijs. Een sessie is een reeks laadminuten zonder pauze van `--gap` uur of langer (standaard
 6). Draai hem op de **Mac-kopie** van InfluxDB, niet op de Pi.
 

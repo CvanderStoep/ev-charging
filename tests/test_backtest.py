@@ -42,8 +42,10 @@ def test_session_costs():
     assert row["vertrek"] == "29-11 07:00"
     assert row["zaptec"] == pytest.approx(6 * 0.30)
     assert row["direct"] == pytest.approx(6 * 0.30)  # 17-20 uur
-    assert row["ons"] == pytest.approx(6 * 0.10)  # 02-05 uur
-    assert row["ons_uren"] == "02,03,04"
+    assert row["A"] == pytest.approx(6 * 0.10)  # 02-05 uur
+    assert row["A_uren"] == "02,03,04"
+    # B: venster 24 u vanaf 17:00, blok van 21/2 = 10,5 u; de goedkoopste 3 uur (02-05) liggen erin, rest 0.30
+    assert row["B"] > row["A"] and row["B"] <= row["direct"]
 
 
 def test_session_across_noon_stays_one():

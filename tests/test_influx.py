@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from ev_charging.controller import Decision, Inputs
-from ev_charging.influx import decision_point, plan_points, plan_updates, would_kw
+from ev_charging.influx import decision_point, plan_points, plan_updates, plug_in_from_modes, would_kw
 from ev_charging.planner import Plan, PlannedSlot
 
 T0 = datetime(2026, 12, 1, 18, 3, 27, tzinfo=timezone.utc)
@@ -86,3 +86,13 @@ def test_plan_updates_zeroes_slots_dropped_from_shorter_plan():
     pts, _ = plan_updates(times, inputs(now=datetime(2026, 12, 1, 20, 5, tzinfo=timezone.utc)), decision(16, p2))
     extra = [p for p in pts if p._time == datetime(2026, 12, 1, 22, tzinfo=timezone.utc)]
     assert len(extra) == 1 and _field(extra[0].to_line_protocol(), "planned_kw") == 0.0
+
+
+def test_plug_in_from_modes():
+    t = lambda h, m=0: datetime(2026, 12, 1, h, m, tzinfo=timezone.utc)
+    modes = [(t(8), "connected_finished"), (t(11, 38), "disconnected"), (t(20, 43), "connected_requesting"),
+             (t(22), "connected_charging"), (t(23, 45), "connected_finished")]
+    assert plug_in_from_modes(modes) == t(20, 43)
+    assert plug_in_from_modes(modes[:2]) is None  # nu niet aangesloten
+    assert plug_in_from_modes([(t(9), "connected_requesting")]) == t(9)  # geen 'disconnected' in de historie
+    assert plug_in_from_modes([]) is None

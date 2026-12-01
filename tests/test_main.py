@@ -1,5 +1,5 @@
 """Runner met een nagebootste Home Assistant: wordt er in droge modus echt niets gestuurd?"""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ev_charging import config as C
@@ -123,3 +123,45 @@ def test_price_points_shape():
     pts = price_points(parse_energyzero(PRICE_RESPONSE))
     lp = [p.to_line_protocol() for p in pts]
     assert len(lp) == 2 and all(l.startswith(MEASUREMENT_PRICES + ",source=energyzero price=") for l in lp)
+
+
+# --- algoritme B in de lus ---------------------------------------------------------------------------
+
+class FakeWriterB(FakeWriter):
+    def __init__(self, restored=None):
+        super().__init__()
+        self.b, self.restored = [], restored
+
+    def write_b(self, inp, dec, state, dry_run):
+        self.b.append((dec.reason, dec.current_a, state.plug_in, state.started))
+
+    def read_b_state(self):
+        return self.restored
+
+
+def test_plug_in_starts_window_for_b():
+    ha = PricedHA({**STATES, C.CHARGER_MODE: "disconnected"})
+    w = FakeWriterB()
+    r = Runner(Config(), ha, writer=w)
+    r.tick(NOW, force_decide=True)
+    assert r.b_state.plug_in is None
+    ha.states[C.CHARGER_MODE] = "connected_requesting"
+    later = NOW + timedelta(minutes=7)
+    r.tick(later, force_decide=True)
+    assert r.b_state.plug_in == later
+    assert w.b[-1][2] == later
+
+
+def test_only_active_algorithm_sends():
+    ha = PricedHA({**STATES})  # aangesloten, prijzen bekend
+    r = Runner(Config(dry_run=False, active_algo="b"), ha, writer=FakeWriterB())
+    dec = r.tick(NOW, force_decide=True)
+    sent = control_calls(ha)
+    assert len(sent) == 1
+    assert sent[0][2]["value"] == r.b_state.current_a  # B's waarde, niet die van A
+
+
+def test_b_state_restored_after_restart():
+    plug_in = NOW - timedelta(hours=3)
+    r = Runner(Config(), PricedHA(STATES), writer=FakeWriterB(restored=(plug_in, True)))
+    assert (r.b_state.plug_in, r.b_state.started) == (plug_in, True)

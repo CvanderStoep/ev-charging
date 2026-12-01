@@ -66,6 +66,11 @@ class Config:
     solar_stop_minutes: int = 10
     solar_beyond_need: bool = True  # zon ook na de behoefte (tot doel-%, of vol als niets is ingevuld)
 
+    # Algoritme B "24-uursvenster" (window_algo.py)
+    window_target_pct: float = 50.0  # blok lang genoeg voor dit deel van de accu (50 % van 42 kWh = 21 kWh)
+    window_horizon_h: float = 24.0  # venster vanaf het inpluggen
+    active_algo: str = "a"  # welk algoritme de laadpaal stuurt als DRY_RUN=false: "a" (zon + goedkoopste uren) of "b"
+
     switch_min_minutes: int = 15  # aan/uit hoogstens 1x per kwartier
     adjust_min_a: int = 2  # zon: alleen bijstellen bij >= 2 A verschil
     adjust_min_minutes: int = 5
@@ -96,4 +101,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         default_power_kw=get("DEFAULT_POWER_KW", d.default_power_kw, float),
         solar_margin_w=get("SOLAR_MARGIN_W", d.solar_margin_w, float),
         solar_beyond_need=_bool(e.get("SOLAR_BEYOND_NEED"), d.solar_beyond_need),
+        window_target_pct=get("WINDOW_TARGET_PCT", d.window_target_pct, float),
+        window_horizon_h=get("WINDOW_HORIZON_H", d.window_horizon_h, float),
+        active_algo=get("ACTIVE_ALGO", d.active_algo).strip().lower(),
     )

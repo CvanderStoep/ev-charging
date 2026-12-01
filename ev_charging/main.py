@@ -21,6 +21,7 @@ from .ha import HAClient, HAError, as_float, as_str
 from .prices import PriceCache
 from .schedule import next_departure, parse_clock
 from .solar import PowerSample, SampleWindow
+from .window_algo import BState, decide_b
 
 log = logging.getLogger("ev_charging")
 C_AMS = ZoneInfo(C.TZ)
@@ -77,6 +78,17 @@ def describe(inp: Inputs, dec: Decision) -> str:
             f"| vertrek {inp.departure:%d-%m %H:%M}{sol}{nxt}")
 
 
+def describe_b(dec, st: BState) -> str:
+    a = "-" if dec.current_a is None else f"{dec.current_a} A"
+    w = ""
+    if dec.window is not None:
+        price = "" if dec.window.avg_price is None else f", gem. € {dec.window.avg_price:.3f}"
+        w = (f" | venster {dec.window.start.astimezone(C_AMS):%d-%m %H:%M}–"
+             f"{dec.window.end.astimezone(C_AMS):%H:%M}{price}")
+    ing = "" if st.plug_in is None else f" | ingeplugd {st.plug_in.astimezone(C_AMS):%d-%m %H:%M}"
+    return f"[B] {a} ({dec.reason}){w}{ing}"
+
+
 class Runner:
     def __init__(self, cfg: C.Config, ha: HAClient, writer=None):
         self.cfg, self.ha, self.writer = cfg, ha, writer
@@ -87,6 +99,23 @@ class Runner:
         self.prev_charger_mode: str | None = None
         self.last_decision: float | None = None
         self.prices_written = 0  # PriceCache.version die al naar InfluxDB is geschreven
+        self.b_state = BState()
+        self._restore_b()
+
+    def _restore_b(self) -> None:
+        """Inplugmoment en 'begonnen' van algoritme B terughalen na een herstart van de container."""
+        if self.writer is None or not hasattr(self.writer, "read_b_state"):
+            return
+        try:
+            restored = self.writer.read_b_state()
+        except Exception as e:
+            log.warning("herstel algoritme B mislukt: %s", e)
+            return
+        if restored:
+            plug_in, started = restored
+            self.b_state = BState(plug_in=plug_in, started=started)
+            log.info("algoritme B hersteld: ingeplugd %s, begonnen %s",
+                     plug_in.astimezone(C_AMS).strftime("%d-%m %H:%M") if plug_in else "-", started)
 
     def tick(self, now: datetime, force_decide: bool = False) -> Decision | None:
         states = self.ha.get_states(C.SAMPLE_ENTITIES)
@@ -96,7 +125,11 @@ class Runner:
 
         if charger_mode == "connected_charging" and s.car_w > 500 and not self.state.solar_active:
             self.session.max_power_kw = max(self.session.max_power_kw, s.car_w / 1000)
-        if self.prev_charger_mode in CONNECTED + ("connected_finished",) and charger_mode == "disconnected":
+        plugged = CONNECTED + ("connected_finished",)
+        if self.prev_charger_mode is not None and self.prev_charger_mode not in plugged and charger_mode in plugged:
+            log.info("auto ingeplugd: venster van algoritme B begint")
+            self.b_state = BState(plug_in=now, current_a=self.b_state.current_a)
+        if self.prev_charger_mode in plugged and charger_mode == "disconnected":
             log.info("auto losgekoppeld")
             self.session = Session()
             if self.cfg.ha_write:
@@ -111,21 +144,30 @@ class Runner:
         inp = read_inputs(states, self.cfg, now, self.window, self.session, self.prices.get(now))
         self._write_prices()
         dec, self.state = decide(inp, self.state, self.cfg)
-        log.info(("[DRY RUN] " if self.cfg.dry_run else "") + describe(inp, dec))
+        dec_b, self.b_state = decide_b(inp, self.b_state, self.cfg)
+        dry = "[DRY RUN] " if self.cfg.dry_run else ""
+        log.info(dry + describe(inp, dec))
+        log.info(dry + describe_b(dec_b, self.b_state))
 
-        if dec.send:
+        # alleen het actieve algoritme stuurt (ACTIVE_ALGO); het andere wordt alleen gelogd
+        active = dec_b if self.cfg.active_algo == "b" else dec
+        if active.send:
             if self.cfg.dry_run:
-                log.info("[DRY RUN] zou %s op %s A zetten", C.AVAILABLE_CURRENT, dec.current_a)
+                log.info("[DRY RUN] zou %s op %s A zetten (algoritme %s)", C.AVAILABLE_CURRENT, active.current_a,
+                         self.cfg.active_algo.upper())
             else:
-                self.ha.call_service("number", "set_value", {"entity_id": C.AVAILABLE_CURRENT, "value": dec.current_a})
-                log.info("%s op %s A gezet", C.AVAILABLE_CURRENT, dec.current_a)
+                self.ha.call_service("number", "set_value", {"entity_id": C.AVAILABLE_CURRENT, "value": active.current_a})
+                log.info("%s op %s A gezet (algoritme %s)", C.AVAILABLE_CURRENT, active.current_a,
+                         self.cfg.active_algo.upper())
         if self.writer is not None:
             try:
                 self.writer.write(inp, dec, self.cfg.dry_run)
+                if hasattr(self.writer, "write_b"):
+                    self.writer.write_b(inp, dec_b, self.b_state, self.cfg.dry_run)
             except Exception as e:  # logging mag het sturen nooit blokkeren
                 log.warning("schrijven naar InfluxDB mislukt: %s", e)
         if self.cfg.ha_write:
-            self._publish(inp, dec)
+            self._publish(inp, dec, dec_b)
         return dec
 
     def _write_prices(self) -> None:
@@ -140,7 +182,7 @@ class Runner:
         except Exception as e:  # logging mag het sturen nooit blokkeren
             log.warning("prijzen naar InfluxDB mislukt: %s", e)
 
-    def _publish(self, inp: Inputs, dec: Decision) -> None:
+    def _publish(self, inp: Inputs, dec: Decision, dec_b=None) -> None:
         upcoming = [s for s in (dec.plan.slots if dec.plan else ()) if s.charge]
         try:
             self.ha.set_state(C.STATUS_SENSOR, dec.reason, {
@@ -154,6 +196,10 @@ class Runner:
                 "volgende_laaduur": upcoming[0].start.isoformat() if upcoming else None,
                 "zon_a": None if dec.solar_a is None else round(dec.solar_a, 1),
                 "droge_modus": self.cfg.dry_run,
+                "actief_algoritme": self.cfg.active_algo.upper(),
+                "b_reden": dec_b.reason if dec_b else None,
+                "b_venster_start": dec_b.window.start.isoformat() if dec_b and dec_b.window else None,
+                "b_ingeplugd": self.b_state.plug_in.isoformat() if self.b_state.plug_in else None,
                 "bijgewerkt": inp.now.isoformat(),
             })
         except HAError as e:
@@ -183,8 +229,8 @@ def main(argv=None) -> int:
     if cfg.influx_url and cfg.influx_token:
         from .influx import InfluxWriter
         writer = InfluxWriter(cfg.influx_url, cfg.influx_token, cfg.influx_org, cfg.influx_bucket)
-    log.info("start: HA=%s, InfluxDB=%s, DRY_RUN=%s, HA_WRITE=%s",
-             cfg.ha_url, cfg.influx_url or "uit", cfg.dry_run, cfg.ha_write)
+    log.info("start: HA=%s, InfluxDB=%s, DRY_RUN=%s, HA_WRITE=%s, ACTIVE_ALGO=%s",
+             cfg.ha_url, cfg.influx_url or "uit", cfg.dry_run, cfg.ha_write, cfg.active_algo.upper())
     runner = Runner(cfg, ha, writer)
 
     stop = False
@@ -212,7 +258,8 @@ def main(argv=None) -> int:
             break
 
     # Bij stoppen in live-modus: paal terug op volle stroom, zodat de auto gewoon laadt zonder ons
-    if not cfg.dry_run and runner.state.current_a not in (None, cfg.max_current_a):
+    active_current = runner.b_state.current_a if cfg.active_algo == "b" else runner.state.current_a
+    if not cfg.dry_run and active_current not in (None, cfg.max_current_a):
         try:
             ha.call_service("number", "set_value", {"entity_id": C.AVAILABLE_CURRENT, "value": cfg.max_current_a})
             log.info("bij stoppen: %s terug op %s A", C.AVAILABLE_CURRENT, cfg.max_current_a)

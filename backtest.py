@@ -4,7 +4,8 @@
 Per laadsessie drie kostenposten, voor dezelfde hoeveelheid kWh:
   direct  = meteen laden vanaf het aansluiten (de 'domme' basis)
   zaptec  = wat er werkelijk gebeurde (het slimme laden van Zaptec)
-  ons     = ev_charging.planner.make_plan
+  A       = ev_charging.planner.make_plan (alleen het prijsdeel; zon zit niet in de backtest)
+  B       = ev_charging.window_algo: 24 uur vanaf het inpluggen, goedkoopste blok voor 50 %, dan doorladen
 
 Kosten zijn op marktprijs incl. btw (EnergyZero). Energiebelasting is per kWh gelijk en valt in het verschil weg.
 
@@ -30,7 +31,9 @@ import pandas as pd
 from influxdb_client import InfluxDBClient
 from influxdb_client.client.warnings import MissingPivotFunction
 
+from ev_charging.config import Config
 from ev_charging.planner import ChargeRequest, PriceSlot, make_plan
+from ev_charging import window_algo
 
 warnings.simplefilter("ignore", MissingPivotFunction)
 try:
@@ -164,6 +167,10 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             price_slots(prices, plug_in_utc, departure_utc),
         )
         ours = plan.expected_cost_eur if plan.expected_cost_eur is not None else float("nan")
+        # algoritme B: 24 uur vanaf het inpluggen, goedkoopste blok voor 50 %, dan doorladen
+        cfg = Config()
+        b_slots = price_slots(prices, plug_in_utc, plug_in_utc + pd.Timedelta(hours=cfg.window_horizon_h + 12))
+        b_cost, b_start = window_algo.simulate_cost(plug_in_utc.to_pydatetime(), energy, power_kw, b_slots, cfg)
 
         rows.append({
             "aangesloten": f"{plug_in:%d-%m %H:%M}",
@@ -173,8 +180,10 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             "kW": power_kw,
             "direct": cost_direct(plug_in_utc, energy, power_kw, prices),
             "zaptec": actual,
-            "ons": ours,
-            "ons_uren": ",".join(f"{s.start.astimezone(plug_in.tz):%H}" for s in plan.slots if s.charge),
+            "A": ours,
+            "B": float("nan") if b_cost is None else b_cost,
+            "A_uren": ",".join(f"{s.start.astimezone(plug_in.tz):%H}" for s in plan.slots if s.charge),
+            "B_start": f"{pd.Timestamp(b_start).tz_convert(plug_in.tz):%d-%m %H:%M}",
         })
     return pd.DataFrame(rows)
 
@@ -214,11 +223,14 @@ def main() -> int:
 
     pd.set_option("display.width", 160)
     print(df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
-    ok = df.dropna(subset=["zaptec", "ons", "direct"])
-    print(f"\n{len(df)} sessies, {len(ok)} met volledige prijzen, {ok['kWh'].sum():.1f} kWh")
-    print(f"totaal  direct: EUR {ok['direct'].sum():.2f}   zaptec: EUR {ok['zaptec'].sum():.2f}   ons: EUR {ok['ons'].sum():.2f}")
-    print(f"ons t.o.v. zaptec: EUR {ok['ons'].sum() - ok['zaptec'].sum():+.2f}   "
-          f"ons t.o.v. direct: EUR {ok['ons'].sum() - ok['direct'].sum():+.2f}")
+    ok = df.dropna(subset=["zaptec", "A", "B", "direct"])
+    kwh = ok["kWh"].sum()
+    print(f"\n{len(df)} sessies, {len(ok)} met volledige prijzen, {kwh:.1f} kWh (alle methodes op dezelfde kWh)")
+    for col, name in (("direct", "direct laden"), ("zaptec", "Zaptec (werkelijk)"),
+                      ("A", "A: zon + goedkoopste uren"), ("B", "B: 24-uursvenster")):
+        per_kwh = ok[col].sum() / kwh if kwh else float("nan")
+        print(f"  {name:28} EUR {ok[col].sum():7.2f}   EUR {per_kwh:.3f}/kWh   "
+              f"t.o.v. Zaptec {ok[col].sum() - ok['zaptec'].sum():+.2f}")
     if args.csv:
         df.to_csv(args.csv, index=False)
     return 0
