@@ -54,8 +54,9 @@ prijzen, intern in UTC.
 ## Logging (InfluxDB)
 
 - `ev_charging` (tag `source: ev-charging`): per beslissing modus, laadstatus, reden, gewenste/gezette stroom,
-  overschot, resterende kWh, `dry_run`.
-- `ev_charging_plan`: gepland vermogen per slot (elke beslissing overschrijft het plan).
+  overschot, resterende kWh, `dry_run`, en `would_kw`: wat ons algoritme zou laden in kW (0 als er geen auto laadt,
+  anders begrensd op het vermogen dat de auto haalt), voor de vergelijking met het gemeten laadvermogen.
+- `ev_charging_plan`: gepland vermogen per slot, op het begin van het kwartier (elke beslissing overschrijft het plan).
 - `energy_prices` (tag `source: energyzero`): de uurprijzen van vandaag en (vanaf ~13:00) morgen, bij elke nieuwe
   ophaling, ook als de auto niet aangesloten is. Marktprijs incl. btw, excl. energiebelasting. Gebruikt door het
   Grafana-dashboard Thuisbatterij.

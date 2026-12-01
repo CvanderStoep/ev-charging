@@ -4,7 +4,7 @@ from __future__ import annotations
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
 
-from .controller import Decision, Inputs
+from .controller import CONNECTED, Decision, Inputs
 
 MEASUREMENT = "ev_charging"
 MEASUREMENT_PLAN = "ev_charging_plan"
@@ -12,8 +12,25 @@ MEASUREMENT_PRICES = "energy_prices"  # uurprijzen vandaag/morgen, ook voor ande
 SOURCE = "ev-charging"
 
 
+def would_kw(inp: Inputs, dec: Decision) -> float:
+    """Wat ons algoritme zou laden, in kW, vergelijkbaar met het gemeten laadvermogen van de auto.
+
+    0 als er geen auto laadt of mag laden (niet aangesloten, vol, modus uit). Anders de gezette stroom × spanning,
+    maar nooit meer dan het verwachte vermogen van de auto: 16 A × 230 V = 3,7 kW haalt de auto niet.
+    """
+    if inp.mode == "uit" or inp.charger_mode not in CONNECTED or not dec.current_a:
+        return 0.0
+    return min(dec.current_a * inp.voltage_v / 1000, inp.charge_power_kw)
+
+
+def _quarter(t):
+    """Begin van het kwartier: het eerste planslot begint op 'nu', maar moet steeds hetzelfde tijdstip krijgen."""
+    return t.replace(minute=t.minute - t.minute % 15, second=0, microsecond=0)
+
+
 def decision_point(inp: Inputs, dec: Decision, dry_run: bool) -> Point:
     p = (Point(MEASUREMENT).tag("source", SOURCE).time(inp.now, WritePrecision.S)
+         .field("would_kw", float(would_kw(inp, dec)))
          .field("mode", inp.mode)
          .field("charger_mode", inp.charger_mode or "unknown")
          .field("reason", dec.reason)
@@ -37,13 +54,14 @@ def decision_point(inp: Inputs, dec: Decision, dry_run: bool) -> Point:
 
 
 def plan_points(dec: Decision) -> list[Point]:
-    """Per slot het geplande vermogen. Elke beslissing overschrijft dezelfde tijdstippen, dus Grafana toont het laatste plan."""
+    """Per slot het geplande vermogen, op het begin van het kwartier. Elke beslissing overschrijft dezelfde
+    tijdstippen, dus Grafana toont het laatste plan zonder losse punten op 'nu'."""
     if dec.plan is None:
         return []
     out = []
     for s in dec.plan.slots:
         hours = (s.end - s.start).total_seconds() / 3600
-        p = (Point(MEASUREMENT_PLAN).tag("source", SOURCE).time(s.start, WritePrecision.S)
+        p = (Point(MEASUREMENT_PLAN).tag("source", SOURCE).time(_quarter(s.start), WritePrecision.S)
              .field("planned_kwh", float(s.kwh))
              .field("planned_kw", float(s.kwh / hours) if hours > 0 else 0.0)
              .field("charge", bool(s.charge)))
