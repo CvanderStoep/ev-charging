@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from ev_charging.controller import Decision, Inputs
-from ev_charging.influx import decision_point, plan_points, would_kw
+from ev_charging.influx import decision_point, plan_points, plan_updates, would_kw
 from ev_charging.planner import Plan, PlannedSlot
 
 T0 = datetime(2026, 12, 1, 18, 3, 27, tzinfo=timezone.utc)
@@ -56,3 +56,33 @@ def test_plan_points_on_quarter_hours():
     times = [p._time for p in pts]
     assert times == [datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc), datetime(2026, 12, 1, 19, 0, tzinfo=timezone.utc)]
     assert _field(pts[0].to_line_protocol(), "planned_kw") == pytest.approx(3.5)  # deel-slot: toch het vermogen
+
+
+def _plan(*slots):
+    return Plan(True, "test", tuple(slots), sum(x.kwh for x in slots), None)
+
+
+def _slot(h, kwh):
+    start = datetime(2026, 12, 1, h, tzinfo=timezone.utc)
+    return PlannedSlot(start, start + timedelta(hours=1), 0.2, kwh > 0, kwh)
+
+
+def test_plan_updates_zeroes_future_slots_when_plan_disappears():
+    # om 19:55 plan: niet om 19:00, wel 20:00 en een rest om 21:00; om 20:46 is de auto vol en is er geen plan meer
+    p1 = _plan(_slot(19, 0.0), _slot(20, 3.5), _slot(21, 0.4))
+    pts, times = plan_updates(set(), inputs(now=datetime(2026, 12, 1, 19, 55, tzinfo=timezone.utc)), decision(0, p1))
+    assert len(pts) == 3
+    pts, times2 = plan_updates(times, inputs(now=datetime(2026, 12, 1, 20, 46, tzinfo=timezone.utc)), decision(None))
+    zeroed = {p._time: _field(p.to_line_protocol(), "planned_kw") for p in pts}
+    # 19:00 en 20:00 zijn verleden en blijven staan; 21:00 (toekomst) wordt 0
+    assert zeroed == {datetime(2026, 12, 1, 21, tzinfo=timezone.utc): 0.0}
+    assert times2 == set()
+
+
+def test_plan_updates_zeroes_slots_dropped_from_shorter_plan():
+    p1 = _plan(_slot(20, 3.5), _slot(21, 3.5), _slot(22, 3.5))
+    _, times = plan_updates(set(), inputs(now=datetime(2026, 12, 1, 20, 0, tzinfo=timezone.utc)), decision(16, p1))
+    p2 = _plan(_slot(20, 3.5), _slot(21, 3.5))  # bijv. vertrektijd vervroegd of minder nodig
+    pts, _ = plan_updates(times, inputs(now=datetime(2026, 12, 1, 20, 5, tzinfo=timezone.utc)), decision(16, p2))
+    extra = [p for p in pts if p._time == datetime(2026, 12, 1, 22, tzinfo=timezone.utc)]
+    assert len(extra) == 1 and _field(extra[0].to_line_protocol(), "planned_kw") == 0.0

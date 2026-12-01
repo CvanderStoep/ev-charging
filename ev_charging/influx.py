@@ -71,6 +71,20 @@ def plan_points(dec: Decision) -> list[Point]:
     return out
 
 
+def plan_updates(prev_times: set, inp: Inputs, dec: Decision) -> tuple[list[Point], set]:
+    """Planpunten van deze beslissing, plus nullen voor toekomstige tijdstippen uit het vorige plan die niet meer in
+    het nieuwe plan zitten (auto vol of losgekoppeld, modus uit, korter plan). Anders blijft een oud plan in de
+    grafiek staan. Geeft (punten, tijdstippen van dit plan) terug."""
+    points = plan_points(dec)
+    times = {p._time for p in points}
+    now_q = _quarter(inp.now)
+    for t in sorted(prev_times - times):
+        if t >= now_q:
+            points.append(Point(MEASUREMENT_PLAN).tag("source", SOURCE).time(t, WritePrecision.S)
+                          .field("planned_kwh", 0.0).field("planned_kw", 0.0).field("charge", False))
+    return points, times
+
+
 def price_points(slots) -> list[Point]:
     """Uurprijzen (EnergyZero, marktprijs incl. btw, excl. energiebelasting) op het begin van elk uur.
     Steeds dezelfde tijdstippen, dus opnieuw schrijven overschrijft alleen."""
@@ -83,9 +97,11 @@ class InfluxWriter:
         self.client = InfluxDBClient(url=url, token=token, org=org, timeout=15_000)
         self.write_api = self.client.write_api(write_options=SYNCHRONOUS)
         self.bucket, self.org = bucket, org
+        self._plan_times: set = set()  # tijdstippen van het laatst geschreven plan
 
     def write(self, inp: Inputs, dec: Decision, dry_run: bool) -> None:
-        self.write_api.write(self.bucket, self.org, [decision_point(inp, dec, dry_run), *plan_points(dec)])
+        plan, self._plan_times = plan_updates(self._plan_times, inp, dec)
+        self.write_api.write(self.bucket, self.org, [decision_point(inp, dec, dry_run), *plan])
 
     def write_prices(self, slots) -> None:
         if slots:
