@@ -7,7 +7,15 @@ Per laadsessie drie kostenposten, voor dezelfde hoeveelheid kWh:
   A       = ev_charging.planner.make_plan (alleen het prijsdeel; zon zit niet in de backtest)
   B       = ev_charging.window_algo: 24 uur vanaf het inpluggen, goedkoopste blok voor 50 %, dan doorladen
 
-Kosten zijn op marktprijs incl. btw (EnergyZero). Energiebelasting is per kWh gelijk en valt in het verschil weg.
+Kosten zijn ZONDER SALDEREN (salderen stopt per 2027-01-01), per minuut:
+  - stroom die extra van het net komt: marktprijs (EnergyZero, incl. btw) + energiebelasting (ENERGY_TAX_EUR_KWH,
+    standaard 0,1065 = tarief 2027 incl. btw)
+  - eigen zon die anders was teruggeleverd: de gemiste terugleverprijs = marktprijs - terugleverkosten
+    (FEED_IN_COST_EUR_KWH, standaard 0)
+Wat 'eigen zon' is, volgt uit de netmeting (Tibber Pulse): het net zonder de auto en zonder de thuisbatterij
+('base' = huisverbruik - zon). Is dat negatief, dan is er zonne-overschot en dekt dat (een deel van) de auto; zo rekent
+algoritme A live ook (de auto gaat voor de batterij). Stroom die de thuisbatterij in de auto ontlaadt, telt hier als
+netstroom (zie kolom 'accu': klein).
 
 Een sessie is een reeks laadminuten zonder pauze van --gap uur of langer (standaard 6), dus ook als hij over
 middag of middernacht heen loopt.
@@ -54,6 +62,10 @@ FILTER_CAR = 'r.entity_id == "marielle_van_ooi_charge_power" and r._field == "va
 FILTER_PRICE = 'r.entity_id == "energyzero_today_energy_current_hour_price" and r._field == "value"'
 FILTER_MODE = 'r.entity_id == "marielle_van_ooi_charger_mode" and r._field == "state"'
 FILTER_BATTERY = 'r.entity_id == "plug_in_battery_power" and r._field == "value"'  # positief = laden
+FILTER_GRID_IMPORT = 'r.entity_id == "tibber_pulse_scheepmakersingel_1_power" and r._field == "value"'
+FILTER_GRID_EXPORT = 'r.entity_id == "tibber_pulse_scheepmakersingel_1_power_production" and r._field == "value"'
+ENERGY_TAX = float(os.getenv("ENERGY_TAX_EUR_KWH", "0.1065"))  # EUR/kWh incl. btw, tarief 2027
+FEED_IN_COST = float(os.getenv("FEED_IN_COST_EUR_KWH", "0.0"))  # EUR/kWh terugleverkosten
 # ev_vertrek door de tijd (lokale datum vanaf, uur): 17:00 bij de start, 08:00 sinds 04-12-2026
 DEPARTURE_HISTORY = ((datetime(2000, 1, 1).date(), 17), (datetime(2026, 12, 4).date(), 8))
 MIN_PLUG_MINUTES = 5  # kortere 'aansluitingen' zijn flitsen bij het loskoppelen
@@ -144,16 +156,59 @@ def kwh_after(start, energy_kwh: float, power_kw: float, unplug) -> float:
     return max(0.0, energy_kwh - in_time)
 
 
-def plan_outcome(plan, energy_kwh: float, power_kw: float, departure, unplug, prices: pd.Series) -> tuple[float, float]:
-    """(kosten, kWh te laat) van plan A. Wat niet vóór het vertrek past, laadt A live direct na het vertrek
-    (REASON_AFTER_DEPARTURE); dat deel wordt hier ook zo gerekend."""
+def plan_outcome(plan, energy_kwh: float, power_kw: float, departure, unplug,
+                 prices: pd.Series) -> tuple[float, float, pd.Series]:
+    """(kosten op marktprijs, kWh te laat, laadprofiel in W) van plan A. Wat niet vóór het vertrek past, laadt A
+    live direct na het vertrek (REASON_AFTER_DEPARTURE); dat deel wordt hier ook zo gerekend."""
     cost = plan.expected_cost_eur if plan.expected_cost_eur is not None else float("nan")
     rest = max(0.0, energy_kwh - sum(s.kwh for s in plan.slots))
     late = plan_kwh_after(plan, unplug)
+    profile = plan_profile(plan)
     if rest > 1e-6:
         cost += cost_direct(departure, rest, power_kw, prices)
         late += kwh_after(departure, rest, power_kw, unplug)
-    return cost, late
+        profile = profile.add(continuous_profile(departure, rest, power_kw), fill_value=0)
+    return cost, late, profile
+
+
+def continuous_profile(start, energy_kwh: float, power_kw: float) -> pd.Series:
+    """Laadvermogen (W) per minuut (UTC) bij onafgebroken laden vanaf 'start' tot de energie binnen is."""
+    start = pd.Timestamp(start).tz_convert("UTC")
+    minutes = int(energy_kwh / power_kw * 60)
+    rest_kwh = energy_kwh - minutes * power_kw / 60
+    values = [power_kw * 1000] * minutes + ([rest_kwh * 60 * 1000] if rest_kwh > 1e-9 else [])
+    idx = pd.date_range(start.floor("min"), periods=len(values), freq="min")
+    return pd.Series(values, index=idx, dtype=float)
+
+
+def plan_profile(plan) -> pd.Series:
+    """Laadvermogen (W) per minuut (UTC) volgens de geplande kWh per slot, gelijk verdeeld over het slot."""
+    parts = []
+    for s in plan.slots:
+        if s.kwh <= 0:
+            continue
+        idx = pd.date_range(pd.Timestamp(s.start).tz_convert("UTC").floor("min"),
+                            pd.Timestamp(s.end).tz_convert("UTC"), freq="min", inclusive="left")
+        if len(idx):
+            parts.append(pd.Series(s.kwh / len(idx) * 60 * 1000, index=idx))
+    if not parts:
+        return pd.Series(dtype=float)
+    return pd.concat(parts).groupby(level=0).sum()
+
+
+def solar_kwh(profile_w: pd.Series, base_w: pd.Series | None) -> float:
+    """kWh van het laadprofiel die gedekt worden door teruglevering die er zonder de auto was geweest.
+    base_w = netvermogen zonder auto en thuisbatterij (W, + = afname, - = zonne-overschot). Onbekend = geen zon."""
+    if base_w is None or base_w.empty or profile_w.empty:
+        return 0.0
+    export = (-base_w.reindex(profile_w.index)).clip(lower=0).fillna(0)
+    return float(pd.concat([profile_w.clip(lower=0), export], axis=1).min(axis=1).sum() / 1000 / 60)
+
+
+def without_netting(market_cost: float, energy_kwh: float, solar: float) -> float:
+    """Kosten zonder salderen. market_cost telt alle kWh tegen de marktprijs; dat is voor zon ook goed (gemiste
+    teruglevering). Netstroom krijgt er energiebelasting bij, zon de terugleverkosten eraf."""
+    return market_cost + ENERGY_TAX * (energy_kwh - solar) - FEED_IN_COST * solar
 
 
 def plan_kwh_after(plan, unplug) -> float:
@@ -249,7 +304,9 @@ def battery_to_car(part_w: pd.Series, battery_w: pd.Series | None) -> float:
 
 
 def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure_hour: int,
-             gap_hours: float = 6.0, windows=None, battery_w: pd.Series | None = None) -> pd.DataFrame:
+             gap_hours: float = 6.0, windows=None, battery_w: pd.Series | None = None,
+             base_w: pd.Series | None = None) -> pd.DataFrame:
+    """Per sessie de kosten ZONDER salderen per methode. base_w: net zonder auto en thuisbatterij (W, UTC/minuut)."""
     local = power_w.tz_convert(TZ)
     rows = []
     prev_end = None
@@ -284,18 +341,31 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             price_slots(prices, plug_in_utc, departure_utc),
         )
         unplug_utc = None if unplug is None else unplug.tz_convert("UTC")
-        ours, late_a = plan_outcome(plan, energy, power_kw, departure_utc, unplug_utc, prices)
+        ours, late_a, prof_a = plan_outcome(plan, energy, power_kw, departure_utc, unplug_utc, prices)
         # A zoals hij live rekent: met de ev_vertrek-instelling als vertrektijd
         dep_set_utc = departure_setting.tz_convert("UTC")
         plan_vt = make_plan(
             ChargeRequest(plug_in_utc.to_pydatetime(), dep_set_utc.to_pydatetime(), energy, power_kw),
             price_slots(prices, plug_in_utc, dep_set_utc),
         )
-        ours_vt, late_avt = plan_outcome(plan_vt, energy, power_kw, dep_set_utc, unplug_utc, prices)
+        ours_vt, late_avt, prof_avt = plan_outcome(plan_vt, energy, power_kw, dep_set_utc, unplug_utc, prices)
         # algoritme B: 24 uur vanaf het inpluggen, goedkoopste blok voor 50 %, dan doorladen
         cfg = Config()
         b_slots = price_slots(prices, plug_in_utc, plug_in_utc + pd.Timedelta(hours=cfg.window_horizon_h + 12))
         b_cost, b_start = window_algo.simulate_cost(plug_in_utc.to_pydatetime(), energy, power_kw, b_slots, cfg)
+        direct_cost = cost_direct(plug_in_utc, energy, power_kw, prices)
+
+        # zon per methode (kWh die door anders teruggeleverde stroom gedekt worden)
+        zaptec_profile = part.clip(lower=0).tz_convert("UTC")
+        zon = {
+            "direct": solar_kwh(continuous_profile(plug_in_utc, energy, power_kw), base_w),
+            "zaptec": solar_kwh(zaptec_profile, base_w),
+            "A": solar_kwh(prof_a, base_w),
+            "A_vt": solar_kwh(prof_avt, base_w),
+            "B": solar_kwh(continuous_profile(pd.Timestamp(b_start), energy, power_kw), base_w),
+        }
+        market = {"direct": direct_cost, "zaptec": actual, "A": ours, "A_vt": ours_vt,
+                  "B": float("nan") if b_cost is None else b_cost}
 
         rows.append({
             "bron": source,
@@ -304,11 +374,9 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             "laden": f"{first:%H:%M}-{last + pd.Timedelta(minutes=1):%H:%M}",
             "kWh": energy,
             "kW": power_kw,
-            "direct": cost_direct(plug_in_utc, energy, power_kw, prices),
-            "zaptec": actual,
-            "A": ours,
-            "A_vt": ours_vt,
-            "B": float("nan") if b_cost is None else b_cost,
+            **{k: without_netting(market[k], energy, zon[k]) for k in market},
+            "zon_Z": zon["zaptec"],
+            "zon_A": zon["A"],
             "laat_dir": kwh_after(plug_in_utc, energy, power_kw, unplug_utc),
             "laat_A": late_a,
             "laat_Avt": late_avt,
@@ -324,7 +392,7 @@ def summarize(df: pd.DataFrame, title: str) -> None:
     ok = df.dropna(subset=["zaptec", "A", "A_vt", "B", "direct"])
     kwh = ok["kWh"].sum()
     print(f"\n{title}: {len(df)} sessies, {len(ok)} met volledige prijzen, {kwh:.1f} kWh "
-          f"(alle methodes op dezelfde kWh)")
+          f"(alle methodes op dezelfde kWh), kosten zonder salderen")
     for col, late, name in (("direct", "laat_dir", "direct laden"), ("zaptec", None, "Zaptec (werkelijk)"),
                             ("A", "laat_A", "A, vertrek = loskoppelen"), ("A_vt", "laat_Avt", "A, vertrek = ev_vertrek"),
                             ("B", "laat_B", "B: 24-uursvenster")):
@@ -364,12 +432,22 @@ def main() -> int:
         prices = query_series(client, org, bucket, FILTER_PRICE, "1h", args.days)
         states = query_states(client, org, bucket, args.days)
         battery = query_series(client, org, bucket, FILTER_BATTERY, "1m", args.days)
+        grid_in = query_series(client, org, bucket, FILTER_GRID_IMPORT, "1m", args.days)
+        grid_out = query_series(client, org, bucket, FILTER_GRID_EXPORT, "1m", args.days)
     if power.empty or prices.empty:
         print(f"Geen data: {len(power)} laadpunten, {len(prices)} prijzen.")
         return 1
 
     windows = plug_windows(states)
-    df = sessions(power, prices, args.plug_in, args.departure, args.gap, windows=windows, battery_w=battery)
+    base = None
+    if not grid_in.empty and not grid_out.empty:
+        net = grid_in.sub(grid_out, fill_value=0)  # + = afname, - = teruglevering
+        # net zonder auto en zonder thuisbatterij (batterij + = laden) = huisverbruik - zon
+        base = net.sub(power.reindex(net.index).fillna(0)).sub(battery.reindex(net.index).fillna(0))
+    print(f"Kosten zonder salderen: marktprijs + energiebelasting {ENERGY_TAX:.4f} EUR/kWh voor netstroom, "
+          f"gemiste terugleverprijs (marktprijs - {FEED_IN_COST:.4f}) voor eigen zon.\n")
+    df = sessions(power, prices, args.plug_in, args.departure, args.gap, windows=windows, battery_w=battery,
+                  base_w=base)
     if df.empty:
         print("Geen laadsessies gevonden.")
         return 1

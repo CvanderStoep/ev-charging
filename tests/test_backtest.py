@@ -1,8 +1,8 @@
 import pandas as pd
 import pytest
 
-from backtest import (assumed_window, cost_direct, find_window, kwh_after, plug_windows, sessions,
-                      setting_departure, split_sessions)
+from backtest import (ENERGY_TAX, assumed_window, continuous_profile, cost_direct, find_window, kwh_after,
+                      plug_windows, sessions, setting_departure, solar_kwh, split_sessions, without_netting)
 
 TZ = "Europe/Amsterdam"
 
@@ -41,9 +41,10 @@ def test_session_costs():
     assert row["kW"] == pytest.approx(2.0)
     assert row["aangesloten"] == "Sat 28-11 17:00"
     assert row["los"] == "29-11 07:00"
-    assert row["zaptec"] == pytest.approx(6 * 0.30)
-    assert row["direct"] == pytest.approx(6 * 0.30)  # 17-20 uur
-    assert row["A"] == pytest.approx(6 * 0.10)  # 02-05 uur
+    # zonder netdata: alles netstroom, dus marktprijs + energiebelasting
+    assert row["zaptec"] == pytest.approx(6 * (0.30 + ENERGY_TAX))
+    assert row["direct"] == pytest.approx(6 * (0.30 + ENERGY_TAX))  # 17-20 uur
+    assert row["A"] == pytest.approx(6 * (0.10 + ENERGY_TAX))  # 02-05 uur
     assert row["A_uren"] == "02,03,04"
     # B: venster 24 u vanaf 17:00, blok van 21/2 = 10,5 u; de goedkoopste 3 uur (02-05) liggen erin, rest 0.30
     assert row["B"] > row["A"] and row["B"] <= row["direct"]
@@ -165,3 +166,35 @@ def test_session_with_real_window_and_battery():
     assert row["laat_A"] == pytest.approx(0.0)
     # accu -> auto: 3 uur laden, steeds 0,5 kW uit de batterij
     assert row["accu"] == pytest.approx(1.5)
+
+
+def test_continuous_profile_energy():
+    prof = continuous_profile(ts("2026-12-08 01:00"), 5.0, 3.5)
+    assert prof.sum() / 1000 / 60 == pytest.approx(5.0)
+    assert prof.index[0] == ts("2026-12-08 01:00").tz_convert("UTC")
+
+
+def test_solar_kwh_only_counts_export_that_was_there_without_car():
+    idx = pd.date_range(ts("2026-12-08 12:00").tz_convert("UTC"), periods=60, freq="min")
+    car = pd.Series(2000.0, index=idx)  # 2 kW, 1 uur = 2 kWh
+    base = pd.Series(-500.0, index=idx)  # huis levert zonder auto 0,5 kW terug
+    assert solar_kwh(car, base) == pytest.approx(0.5)
+    base = pd.Series(-3000.0, index=idx)  # meer teruglevering dan de auto gebruikt
+    assert solar_kwh(car, base) == pytest.approx(2.0)
+    base = pd.Series(300.0, index=idx)  # afname: geen zon over
+    assert solar_kwh(car, base) == pytest.approx(0.0)
+    assert solar_kwh(car, None) == 0.0
+
+
+def test_without_netting():
+    # 10 kWh tegen marktprijs EUR 2,00; 4 kWh daarvan eigen zon: belasting alleen over 6 kWh netstroom
+    assert without_netting(2.0, 10.0, 4.0) == pytest.approx(2.0 + ENERGY_TAX * 6)
+
+
+def test_session_with_solar_is_cheaper_without_netting():
+    power, prices = make_data()
+    base = pd.Series(-5000.0, index=power.index)  # stel: het huis leverde de hele tijd 5 kW terug
+    df = sessions(power, prices, 17, 7, base_w=base)
+    row = df.iloc[0]
+    assert row["zon_Z"] == pytest.approx(6.0)
+    assert row["zaptec"] == pytest.approx(6 * 0.30)  # alleen gemiste teruglevering, geen belasting
