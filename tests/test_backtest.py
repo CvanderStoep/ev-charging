@@ -1,7 +1,8 @@
 import pandas as pd
 import pytest
 
-from backtest import assumed_window, cost_direct, sessions, split_sessions
+from backtest import (assumed_window, cost_direct, find_window, kwh_after, plug_windows, sessions,
+                      setting_departure, split_sessions)
 
 TZ = "Europe/Amsterdam"
 
@@ -38,8 +39,8 @@ def test_session_costs():
     row = df.iloc[0]
     assert row["kWh"] == pytest.approx(6.0)
     assert row["kW"] == pytest.approx(2.0)
-    assert row["aangesloten"] == "28-11 17:00"
-    assert row["vertrek"] == "29-11 07:00"
+    assert row["aangesloten"] == "Sat 28-11 17:00"
+    assert row["los"] == "29-11 07:00"
     assert row["zaptec"] == pytest.approx(6 * 0.30)
     assert row["direct"] == pytest.approx(6 * 0.30)  # 17-20 uur
     assert row["A"] == pytest.approx(6 * 0.10)  # 02-05 uur
@@ -110,3 +111,57 @@ def test_window_with_departure_17_daytime_start_is_plug_in():
     assert (plug_in, dep) == (ts("2026-11-20 10:00"), ts("2026-11-20 17:00"))
     plug_in, dep = assumed_window(ts("2026-11-21 02:00"), ts("2026-11-21 05:00"), None, 17, 17)
     assert (plug_in, dep) == (ts("2026-11-20 17:00"), ts("2026-11-21 17:00"))
+
+
+def states(*events):
+    idx = [ts(t).tz_convert("UTC") for t, _ in events]
+    return pd.Series([v for _, v in events], index=idx)
+
+
+def test_plug_windows_ignores_unplug_blip_and_keeps_open_window():
+    s = states(
+        ("2026-12-07 20:55", "connected_requesting"),
+        ("2026-12-08 02:02", "connected_charging"),
+        ("2026-12-08 03:14", "connected_finished"),
+        ("2026-12-08 09:42", "connected_charging"),  # flits bij loskoppelen
+        ("2026-12-08 09:43", "disconnected"),
+        ("2026-12-08 09:43", "connected_requesting"),  # flits na loskoppelen: < 5 min
+        ("2026-12-08 09:44", "disconnected"),
+        ("2026-12-08 12:01", "connected_requesting"),
+    )
+    w = plug_windows(s)
+    assert w == [(ts("2026-12-07 20:55"), ts("2026-12-08 09:43")), (ts("2026-12-08 12:01"), None)]
+
+
+def test_find_window():
+    w = [(ts("2026-12-07 20:55"), ts("2026-12-08 09:43")), (ts("2026-12-08 12:01"), None)]
+    assert find_window(w, ts("2026-12-08 02:02"), ts("2026-12-08 03:13")) == w[0]
+    assert find_window(w, ts("2026-12-09 02:00"), ts("2026-12-09 04:00")) == w[1]
+    assert find_window(w, ts("2026-12-06 02:00"), ts("2026-12-06 04:00")) is None
+
+
+def test_setting_departure_follows_history():
+    assert setting_departure(ts("2026-12-01 19:00")) == ts("2026-12-02 17:00")
+    assert setting_departure(ts("2026-12-01 10:00")) == ts("2026-12-01 17:00")
+    assert setting_departure(ts("2026-12-07 20:55")) == ts("2026-12-08 08:00")
+
+
+def test_kwh_after():
+    assert kwh_after(ts("2026-12-08 01:00"), 7.0, 3.5, ts("2026-12-08 09:00")) == pytest.approx(0.0)
+    assert kwh_after(ts("2026-12-08 08:00"), 7.0, 3.5, ts("2026-12-08 09:00")) == pytest.approx(3.5)
+    assert kwh_after(ts("2026-12-08 10:00"), 7.0, 3.5, ts("2026-12-08 09:00")) == pytest.approx(7.0)
+    assert kwh_after(ts("2026-12-08 10:00"), 7.0, 3.5, None) == 0.0
+
+
+def test_session_with_real_window_and_battery():
+    power, prices = make_data()
+    windows = [(ts("2026-11-28 18:00").tz_convert("UTC"), ts("2026-11-29 04:00").tz_convert("UTC"))]
+    batt = pd.Series(-500.0, index=power.index)  # batterij ontlaadt continu 0,5 kW
+    df = sessions(power, prices, 17, 7, windows=windows, battery_w=batt)
+    row = df.iloc[0]
+    assert row["bron"] == "echt"
+    assert row["los"] == "29-11 04:00"
+    # A met vertrek = loskoppelen (04:00): 02-04 uur goedkoop (4 kWh), 2 kWh in het goedkoopste dure uur
+    assert row["laat_A"] == pytest.approx(0.0)
+    # accu -> auto: 3 uur laden, steeds 0,5 kW uit de batterij
+    assert row["accu"] == pytest.approx(1.5)

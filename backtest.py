@@ -12,8 +12,14 @@ Kosten zijn op marktprijs incl. btw (EnergyZero). Energiebelasting is per kWh ge
 Een sessie is een reeks laadminuten zonder pauze van --gap uur of langer (standaard 6), dus ook als hij over
 middag of middernacht heen loopt.
 
-Beperking: het tijdstip van aansluiten en vertrekken staat niet in InfluxDB; zie assumed_window(). Het
-aangenomen venster kan ruimer zijn dan in werkelijkheid, en dan ziet ons plan er te gunstig uit.
+Aansluiten en loskoppelen komen sinds 28-11-2026 uit sensor.marielle_van_ooi_charger_mode (plug_windows()).
+Voor sessies daarvoor blijft de aanname van assumed_window() gelden (kolom 'bron' = aanname).
+
+A wordt twee keer doorgerekend:
+  A       vertrek = het echte loskoppelen (achteraf bekend; iets te gunstig)
+  A_vt    vertrek = de ev_vertrek-instelling van dat moment (DEPARTURE_HISTORY), wat A live ook ziet
+'laat_*' = kWh die bij het loskoppelen nog niet geladen waren (de auto was dan niet zo vol als bij Zaptec).
+'accu' = kWh die de thuisbatterij ontlaadde terwijl de auto werkelijk (Zaptec) laadde.
 
 Standaard op de Mac-kopie van InfluxDB (localhost); niet op de Pi draaien (zware query's).
 
@@ -46,6 +52,11 @@ except ImportError:
 TZ = "Europe/Amsterdam"
 FILTER_CAR = 'r.entity_id == "marielle_van_ooi_charge_power" and r._field == "value"'
 FILTER_PRICE = 'r.entity_id == "energyzero_today_energy_current_hour_price" and r._field == "value"'
+FILTER_MODE = 'r.entity_id == "marielle_van_ooi_charger_mode" and r._field == "state"'
+FILTER_BATTERY = 'r.entity_id == "plug_in_battery_power" and r._field == "value"'  # positief = laden
+# ev_vertrek door de tijd (lokale datum vanaf, uur): 17:00 bij de start, 08:00 sinds 04-12-2026
+DEPARTURE_HISTORY = ((datetime(2000, 1, 1).date(), 17), (datetime(2026, 12, 4).date(), 8))
+MIN_PLUG_MINUTES = 5  # kortere 'aansluitingen' zijn flitsen bij het loskoppelen
 CHARGING_W = 100  # vanaf dit vermogen telt een minuut als 'laden'
 MIN_SESSION_KWH = 0.5
 PI_HOSTS = ("192.168.68.131", "raspberrypi400")
@@ -69,6 +80,92 @@ from(bucket: "{bucket}")
     s = df.set_index("_time")["_value"].astype(float)
     s.index = pd.to_datetime(s.index, utc=True)
     return s.sort_index()
+
+
+def query_states(client: InfluxDBClient, org: str, bucket: str, days: int) -> pd.Series:
+    """Ruwe statuswissels van de laadpaal (tekst), op tijd gesorteerd."""
+    q = f'''
+from(bucket: "{bucket}")
+  |> range(start: -{days}d)
+  |> filter(fn: (r) => {FILTER_MODE})
+  |> keep(columns: ["_time", "_value"])
+'''
+    df = client.query_api().query_data_frame(q, org=org)
+    if isinstance(df, list):
+        df = pd.concat(df) if df else pd.DataFrame()
+    if df.empty:
+        return pd.Series(dtype=str)
+    s = df.set_index("_time")["_value"].astype(str)
+    s.index = pd.to_datetime(s.index, utc=True)
+    return s.sort_index()
+
+
+def plug_windows(states: pd.Series, end=None) -> list[tuple[pd.Timestamp, pd.Timestamp | None]]:
+    """(aangesloten, losgekoppeld) uit de statuswissels. Eerste connected_* na 'disconnected' = aansluiten;
+    'disconnected' = loskoppelen. Een venster korter dan MIN_PLUG_MINUTES is een flits bij het loskoppelen en telt
+    niet. Nog aangesloten aan het eind: losgekoppeld = None (of 'end' als die is opgegeven)."""
+    out, plugged = [], None
+    for t, state in states.items():
+        if state == "disconnected":
+            if plugged is not None:
+                if t - plugged >= pd.Timedelta(minutes=MIN_PLUG_MINUTES):
+                    out.append((plugged, t))
+                plugged = None
+        elif state.startswith("connected") and plugged is None:
+            plugged = t
+    if plugged is not None:
+        out.append((plugged, end))
+    return out
+
+
+def find_window(windows, first, last):
+    """Het aansluitvenster waarin de laadsessie (first..last) valt, of None."""
+    for plug_in, unplug in windows:
+        if plug_in <= first + pd.Timedelta(minutes=1) and (unplug is None or unplug >= last):
+            return plug_in, unplug
+    return None
+
+
+def setting_departure(plug_in: pd.Timestamp) -> pd.Timestamp:
+    """Eerstvolgende ev_vertrek na het aansluiten, volgens DEPARTURE_HISTORY."""
+    local = plug_in.tz_convert(TZ)
+    hour = [h for since, h in DEPARTURE_HISTORY if since <= local.date()][-1]
+    dep = at_local(local.date(), hour)
+    if dep <= local:
+        dep = at_local(local.date() + timedelta(days=1), hour)
+    return dep
+
+
+def kwh_after(start, energy_kwh: float, power_kw: float, unplug) -> float:
+    """Onafgebroken laden vanaf 'start': hoeveel kWh valt na het loskoppelen?"""
+    if unplug is None:
+        return 0.0
+    in_time = max(0.0, (unplug - start) / pd.Timedelta(hours=1)) * power_kw
+    return max(0.0, energy_kwh - in_time)
+
+
+def plan_outcome(plan, energy_kwh: float, power_kw: float, departure, unplug, prices: pd.Series) -> tuple[float, float]:
+    """(kosten, kWh te laat) van plan A. Wat niet vóór het vertrek past, laadt A live direct na het vertrek
+    (REASON_AFTER_DEPARTURE); dat deel wordt hier ook zo gerekend."""
+    cost = plan.expected_cost_eur if plan.expected_cost_eur is not None else float("nan")
+    rest = max(0.0, energy_kwh - sum(s.kwh for s in plan.slots))
+    late = plan_kwh_after(plan, unplug)
+    if rest > 1e-6:
+        cost += cost_direct(departure, rest, power_kw, prices)
+        late += kwh_after(departure, rest, power_kw, unplug)
+    return cost, late
+
+
+def plan_kwh_after(plan, unplug) -> float:
+    """kWh uit het plan die na het loskoppelen vallen."""
+    late = 0.0
+    for s in plan.slots:
+        if s.kwh <= 0 or unplug is None or s.end <= unplug:
+            continue
+        span = (s.end - s.start).total_seconds()
+        after = (s.end - max(s.start, unplug.to_pydatetime())).total_seconds()
+        late += s.kwh * min(1.0, after / span)
+    return max(0.0, late)
 
 
 def price_slots(prices: pd.Series, start, end) -> list[PriceSlot]:
@@ -141,8 +238,18 @@ def at_local(day, hour: int) -> pd.Timestamp:
         TZ, ambiguous=True, nonexistent="shift_forward")
 
 
+def battery_to_car(part_w: pd.Series, battery_w: pd.Series | None) -> float:
+    """kWh die de thuisbatterij ontlaadde terwijl de auto laadde (per minuut het kleinste van de twee)."""
+    if battery_w is None or battery_w.empty:
+        return float("nan")
+    batt = battery_w.reindex(part_w.index.tz_convert("UTC")).to_numpy()
+    discharge = (-pd.Series(batt, index=part_w.index)).clip(lower=0).fillna(0)
+    car = part_w.where(part_w > CHARGING_W, 0)
+    return float(pd.concat([car, discharge], axis=1).min(axis=1).sum() / 1000 / 60)
+
+
 def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure_hour: int,
-             gap_hours: float = 6.0) -> pd.DataFrame:
+             gap_hours: float = 6.0, windows=None, battery_w: pd.Series | None = None) -> pd.DataFrame:
     local = power_w.tz_convert(TZ)
     rows = []
     prev_end = None
@@ -151,7 +258,17 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
         charging = part[part > CHARGING_W]
         kwh_minute = part.clip(lower=0) / 1000 / 60
         energy = kwh_minute.sum()
-        plug_in, departure = assumed_window(first, last, prev_end, plug_in_hour, departure_hour)
+        window = find_window(windows or [], first, last)
+        if window is not None:
+            plug_in = window[0].tz_convert(TZ)
+            unplug = None if window[1] is None else window[1].tz_convert(TZ)
+            # nog aangesloten: neem als vertrek het moment waarop het laden klaar was
+            departure = unplug if unplug is not None else last + pd.Timedelta(minutes=1)
+            departure_setting = setting_departure(plug_in)
+            source = "echt"
+        else:
+            plug_in, departure = assumed_window(first, last, prev_end, plug_in_hour, departure_hour)
+            unplug, departure_setting, source = None, departure, "aanname"
         prev_end = last + pd.Timedelta(minutes=1)
         if energy < MIN_SESSION_KWH:
             continue
@@ -166,26 +283,59 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             ChargeRequest(plug_in_utc.to_pydatetime(), departure_utc.to_pydatetime(), energy, power_kw),
             price_slots(prices, plug_in_utc, departure_utc),
         )
-        ours = plan.expected_cost_eur if plan.expected_cost_eur is not None else float("nan")
+        unplug_utc = None if unplug is None else unplug.tz_convert("UTC")
+        ours, late_a = plan_outcome(plan, energy, power_kw, departure_utc, unplug_utc, prices)
+        # A zoals hij live rekent: met de ev_vertrek-instelling als vertrektijd
+        dep_set_utc = departure_setting.tz_convert("UTC")
+        plan_vt = make_plan(
+            ChargeRequest(plug_in_utc.to_pydatetime(), dep_set_utc.to_pydatetime(), energy, power_kw),
+            price_slots(prices, plug_in_utc, dep_set_utc),
+        )
+        ours_vt, late_avt = plan_outcome(plan_vt, energy, power_kw, dep_set_utc, unplug_utc, prices)
         # algoritme B: 24 uur vanaf het inpluggen, goedkoopste blok voor 50 %, dan doorladen
         cfg = Config()
         b_slots = price_slots(prices, plug_in_utc, plug_in_utc + pd.Timedelta(hours=cfg.window_horizon_h + 12))
         b_cost, b_start = window_algo.simulate_cost(plug_in_utc.to_pydatetime(), energy, power_kw, b_slots, cfg)
 
         rows.append({
-            "aangesloten": f"{plug_in:%d-%m %H:%M}",
-            "vertrek": f"{departure:%d-%m %H:%M}",
-            "laden": f"{first:%d-%m %H:%M}-{last + pd.Timedelta(minutes=1):%H:%M}",
+            "bron": source,
+            "aangesloten": f"{plug_in:%a %d-%m %H:%M}",
+            "los": f"{departure:%d-%m %H:%M}" + ("" if unplug is not None or source == "aanname" else "*"),
+            "laden": f"{first:%H:%M}-{last + pd.Timedelta(minutes=1):%H:%M}",
             "kWh": energy,
             "kW": power_kw,
             "direct": cost_direct(plug_in_utc, energy, power_kw, prices),
             "zaptec": actual,
             "A": ours,
+            "A_vt": ours_vt,
             "B": float("nan") if b_cost is None else b_cost,
+            "laat_dir": kwh_after(plug_in_utc, energy, power_kw, unplug_utc),
+            "laat_A": late_a,
+            "laat_Avt": late_avt,
+            "laat_B": kwh_after(pd.Timestamp(b_start), energy, power_kw, unplug_utc),
+            "accu": battery_to_car(part, battery_w),
             "A_uren": ",".join(f"{s.start.astimezone(plug_in.tz):%H}" for s in plan.slots if s.charge),
             "B_start": f"{pd.Timestamp(b_start).tz_convert(plug_in.tz):%d-%m %H:%M}",
         })
     return pd.DataFrame(rows)
+
+
+def summarize(df: pd.DataFrame, title: str) -> None:
+    ok = df.dropna(subset=["zaptec", "A", "A_vt", "B", "direct"])
+    kwh = ok["kWh"].sum()
+    print(f"\n{title}: {len(df)} sessies, {len(ok)} met volledige prijzen, {kwh:.1f} kWh "
+          f"(alle methodes op dezelfde kWh)")
+    for col, late, name in (("direct", "laat_dir", "direct laden"), ("zaptec", None, "Zaptec (werkelijk)"),
+                            ("A", "laat_A", "A, vertrek = loskoppelen"), ("A_vt", "laat_Avt", "A, vertrek = ev_vertrek"),
+                            ("B", "laat_B", "B: 24-uursvenster")):
+        per_kwh = ok[col].sum() / kwh if kwh else float("nan")
+        late_txt = "" if late is None else (f"   te laat {ok[late].sum():5.1f} kWh in "
+                                            f"{int((ok[late] > 0.05).sum())} sessies")
+        print(f"  {name:26} EUR {ok[col].sum():7.2f}   EUR {per_kwh:.3f}/kWh   "
+              f"t.o.v. Zaptec {ok[col].sum() - ok['zaptec'].sum():+6.2f}{late_txt}")
+    if ok["accu"].notna().any():
+        print(f"  thuisbatterij -> auto tijdens Zaptec-laden: {ok['accu'].sum():.1f} kWh "
+              f"in {int((ok['accu'] > 0.05).sum())} sessies")
 
 
 def main() -> int:
@@ -212,25 +362,26 @@ def main() -> int:
     with InfluxDBClient(url=url, token=token, org=org, timeout=120_000) as client:
         power = query_series(client, org, bucket, FILTER_CAR, "1m", args.days)
         prices = query_series(client, org, bucket, FILTER_PRICE, "1h", args.days)
+        states = query_states(client, org, bucket, args.days)
+        battery = query_series(client, org, bucket, FILTER_BATTERY, "1m", args.days)
     if power.empty or prices.empty:
         print(f"Geen data: {len(power)} laadpunten, {len(prices)} prijzen.")
         return 1
 
-    df = sessions(power, prices, args.plug_in, args.departure, args.gap)
+    windows = plug_windows(states)
+    df = sessions(power, prices, args.plug_in, args.departure, args.gap, windows=windows, battery_w=battery)
     if df.empty:
         print("Geen laadsessies gevonden.")
         return 1
 
-    pd.set_option("display.width", 160)
+    pd.set_option("display.width", 250)
+    pd.set_option("display.max_columns", 30)
     print(df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
-    ok = df.dropna(subset=["zaptec", "A", "B", "direct"])
-    kwh = ok["kWh"].sum()
-    print(f"\n{len(df)} sessies, {len(ok)} met volledige prijzen, {kwh:.1f} kWh (alle methodes op dezelfde kWh)")
-    for col, name in (("direct", "direct laden"), ("zaptec", "Zaptec (werkelijk)"),
-                      ("A", "A: zon + goedkoopste uren"), ("B", "B: 24-uursvenster")):
-        per_kwh = ok[col].sum() / kwh if kwh else float("nan")
-        print(f"  {name:28} EUR {ok[col].sum():7.2f}   EUR {per_kwh:.3f}/kWh   "
-              f"t.o.v. Zaptec {ok[col].sum() - ok['zaptec'].sum():+.2f}")
+    print("* = nog aangesloten; als vertrek geldt het einde van het laden")
+    summarize(df, "Alle sessies")
+    real = df[df["bron"] == "echt"]
+    if len(real) and len(real) < len(df):
+        summarize(real, "Alleen sessies met echte aansluittijden")
     if args.csv:
         df.to_csv(args.csv, index=False)
     return 0
