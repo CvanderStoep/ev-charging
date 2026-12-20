@@ -29,6 +29,12 @@ A wordt twee keer doorgerekend:
 'laat_*' = kWh die bij het loskoppelen nog niet geladen waren (de auto was dan niet zo vol als bij Zaptec).
 'accu' = kWh die de thuisbatterij ontlaadde terwijl de auto werkelijk (Zaptec) laadde.
 
+Live (wat de container op de Pi in droge modus besliste, sinds 01-12-2026; measurement ev_charging):
+  A_live  wat A op elk moment zou laden (would_kw), met de informatie die hij toen had. In droge modus telt A
+          af op wat Zaptec werkelijk laadt, en laadt hij niet meer als Zaptec de auto al vol heeft: kWh_Al is
+          daarom vaak minder dan kWh. Vergelijk A_live dus op EUR/kWh (A_l/kWh), niet op het totaal.
+  B_live  zelfde kWh als Zaptec, vanaf het blok dat B live koos (laatste window_start in de sessie).
+
 Standaard op de Mac-kopie van InfluxDB (localhost); niet op de Pi draaien (zware query's).
 
     uv run python backtest.py --days 60
@@ -205,6 +211,50 @@ def solar_kwh(profile_w: pd.Series, base_w: pd.Series | None) -> float:
     return float(pd.concat([profile_w.clip(lower=0), export], axis=1).min(axis=1).sum() / 1000 / 60)
 
 
+def query_live(client: InfluxDBClient, org: str, bucket: str, days: int, field: str, algo_b: bool) -> pd.Series:
+    """Ruwe live waarden (elke ~5 min) van algoritme A (geen algo-tag) of B (algo=b)."""
+    algo = 'r.algo == "b"' if algo_b else "not exists r.algo"
+    q = f'''
+from(bucket: "{bucket}")
+  |> range(start: -{days}d)
+  |> filter(fn: (r) => r._measurement == "ev_charging" and r._field == "{field}" and {algo})
+  |> keep(columns: ["_time", "_value"])
+'''
+    df = client.query_api().query_data_frame(q, org=org)
+    if isinstance(df, list):
+        df = pd.concat(df) if df else pd.DataFrame()
+    if df.empty:
+        return pd.Series(dtype=float)
+    out = df.set_index("_time")["_value"].astype(float)
+    out.index = pd.to_datetime(out.index, utc=True)
+    return out.sort_index()
+
+
+def live_profile(would_kw: pd.Series, start, end) -> pd.Series | None:
+    """Live laadprofiel (W per minuut, UTC) tussen start en end: de laatste beslissing geldt tot de volgende,
+    hooguit 10 minuten (langer stil = container gestopt, telt als 0). None als er in dit venster geen data is."""
+    start, end = pd.Timestamp(start).tz_convert("UTC"), pd.Timestamp(end).tz_convert("UTC")
+    if would_kw[(would_kw.index >= start) & (would_kw.index < end)].empty:
+        return None
+    grid = pd.DataFrame({"t": pd.date_range(start.floor("min"), end, freq="min", inclusive="left")})
+    samples = pd.DataFrame({"t": would_kw.index, "kw": would_kw.to_numpy()})
+    merged = pd.merge_asof(grid, samples, on="t", direction="backward",
+                           tolerance=pd.Timedelta(minutes=10) - pd.Timedelta(seconds=1))
+    return pd.Series(merged["kw"].fillna(0).clip(lower=0).to_numpy() * 1000, index=pd.DatetimeIndex(merged["t"]))
+
+
+def profile_market_cost(profile_w: pd.Series, prices: pd.Series) -> float:
+    """Kosten van een laadprofiel tegen de marktprijs (alle kWh)."""
+    if profile_w.empty:
+        return 0.0
+    p = prices.reindex(profile_w.index.floor("h")).to_numpy()
+    kwh = profile_w.to_numpy() / 1000 / 60
+    used = kwh > 0
+    if pd.isna(p[used]).any():
+        return float("nan")
+    return float((kwh[used] * p[used]).sum())
+
+
 def without_netting(market_cost: float, energy_kwh: float, solar: float) -> float:
     """Kosten zonder salderen. market_cost telt alle kWh tegen de marktprijs; dat is voor zon ook goed (gemiste
     teruglevering). Netstroom krijgt er energiebelasting bij, zon de terugleverkosten eraf."""
@@ -305,7 +355,8 @@ def battery_to_car(part_w: pd.Series, battery_w: pd.Series | None) -> float:
 
 def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure_hour: int,
              gap_hours: float = 6.0, windows=None, battery_w: pd.Series | None = None,
-             base_w: pd.Series | None = None) -> pd.DataFrame:
+             base_w: pd.Series | None = None, live_a: pd.Series | None = None,
+             live_b_start: pd.Series | None = None) -> pd.DataFrame:
     """Per sessie de kosten ZONDER salderen per methode. base_w: net zonder auto en thuisbatterij (W, UTC/minuut)."""
     local = power_w.tz_convert(TZ)
     rows = []
@@ -367,6 +418,23 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
         market = {"direct": direct_cost, "zaptec": actual, "A": ours, "A_vt": ours_vt,
                   "B": float("nan") if b_cost is None else b_cost}
 
+        # live: A zoals hij in droge modus besliste, B vanaf het blok dat hij live koos
+        a_live = b_live = kwh_al = laat_bl = float("nan")
+        b_live_start = ""
+        if source == "echt" and live_a is not None and not live_a.empty:
+            prof = live_profile(live_a, plug_in_utc, departure_utc)
+            if prof is not None:
+                kwh_al = float(prof.sum() / 1000 / 60)
+                a_live = without_netting(profile_market_cost(prof, prices), kwh_al, solar_kwh(prof, base_w))
+        if source == "echt" and live_b_start is not None and not live_b_start.empty:
+            sel = live_b_start[(live_b_start.index >= plug_in_utc) & (live_b_start.index < departure_utc)]
+            if not sel.empty:
+                bl_start = pd.Timestamp(int(sel.iloc[-1]), unit="s", tz="UTC")
+                prof_bl = continuous_profile(bl_start, energy, power_kw)
+                b_live = without_netting(profile_market_cost(prof_bl, prices), energy, solar_kwh(prof_bl, base_w))
+                laat_bl = kwh_after(bl_start, energy, power_kw, unplug_utc)
+                b_live_start = f"{bl_start.tz_convert(plug_in.tz):%d-%m %H:%M}"
+
         rows.append({
             "bron": source,
             "aangesloten": f"{plug_in:%a %d-%m %H:%M}",
@@ -381,14 +449,19 @@ def sessions(power_w: pd.Series, prices: pd.Series, plug_in_hour: int, departure
             "laat_A": late_a,
             "laat_Avt": late_avt,
             "laat_B": kwh_after(pd.Timestamp(b_start), energy, power_kw, unplug_utc),
+            "B_live": b_live,
+            "laat_Bl": laat_bl,
+            "A_live": a_live,
+            "kWh_Al": kwh_al,
             "accu": battery_to_car(part, battery_w),
             "A_uren": ",".join(f"{s.start.astimezone(plug_in.tz):%H}" for s in plan.slots if s.charge),
             "B_start": f"{pd.Timestamp(b_start).tz_convert(plug_in.tz):%d-%m %H:%M}",
+            "Bl_start": b_live_start,
         })
     return pd.DataFrame(rows)
 
 
-def summarize(df: pd.DataFrame, title: str) -> None:
+def summarize(df: pd.DataFrame, title: str, show_live: bool = True) -> None:
     ok = df.dropna(subset=["zaptec", "A", "A_vt", "B", "direct"])
     kwh = ok["kWh"].sum()
     print(f"\n{title}: {len(df)} sessies, {len(ok)} met volledige prijzen, {kwh:.1f} kWh "
@@ -401,6 +474,17 @@ def summarize(df: pd.DataFrame, title: str) -> None:
                                             f"{int((ok[late] > 0.05).sum())} sessies")
         print(f"  {name:26} EUR {ok[col].sum():7.2f}   EUR {per_kwh:.3f}/kWh   "
               f"t.o.v. Zaptec {ok[col].sum() - ok['zaptec'].sum():+6.2f}{late_txt}")
+    live = df.dropna(subset=["zaptec", "B_live", "A_live"])
+    if show_live and len(live):
+        z_kwh = live["kWh"].sum()
+        print(f"  live (droge modus, {len(live)} sessies sinds 01-12, {z_kwh:.1f} kWh):")
+        print(f"    {'Zaptec (zelfde sessies)':24} EUR {live['zaptec'].sum():7.2f}   EUR {live['zaptec'].sum() / z_kwh:.3f}/kWh")
+        print(f"    {'B live (zelfde kWh)':24} EUR {live['B_live'].sum():7.2f}   EUR {live['B_live'].sum() / z_kwh:.3f}/kWh   "
+              f"t.o.v. Zaptec {live['B_live'].sum() - live['zaptec'].sum():+6.2f}   te laat {live['laat_Bl'].sum():5.1f} kWh in "
+              f"{int((live['laat_Bl'] > 0.05).sum())} sessies")
+        a_kwh = live["kWh_Al"].sum()
+        print(f"    {'A live (eigen kWh)':24} EUR {live['A_live'].sum():7.2f}   EUR {live['A_live'].sum() / a_kwh:.3f}/kWh   "
+              f"over {a_kwh:.1f} kWh ({a_kwh / z_kwh:.0%} van wat Zaptec laadde)")
     if ok["accu"].notna().any():
         print(f"  thuisbatterij -> auto tijdens Zaptec-laden: {ok['accu'].sum():.1f} kWh "
               f"in {int((ok['accu'] > 0.05).sum())} sessies")
@@ -434,6 +518,8 @@ def main() -> int:
         battery = query_series(client, org, bucket, FILTER_BATTERY, "1m", args.days)
         grid_in = query_series(client, org, bucket, FILTER_GRID_IMPORT, "1m", args.days)
         grid_out = query_series(client, org, bucket, FILTER_GRID_EXPORT, "1m", args.days)
+        live_a = query_live(client, org, bucket, args.days, "would_kw", algo_b=False)
+        live_b_start = query_live(client, org, bucket, args.days, "window_start", algo_b=True)
     if power.empty or prices.empty:
         print(f"Geen data: {len(power)} laadpunten, {len(prices)} prijzen.")
         return 1
@@ -447,7 +533,7 @@ def main() -> int:
     print(f"Kosten zonder salderen: marktprijs + energiebelasting {ENERGY_TAX:.4f} EUR/kWh voor netstroom, "
           f"gemiste terugleverprijs (marktprijs - {FEED_IN_COST:.4f}) voor eigen zon.\n")
     df = sessions(power, prices, args.plug_in, args.departure, args.gap, windows=windows, battery_w=battery,
-                  base_w=base)
+                  base_w=base, live_a=live_a, live_b_start=live_b_start)
     if df.empty:
         print("Geen laadsessies gevonden.")
         return 1
@@ -456,9 +542,10 @@ def main() -> int:
     pd.set_option("display.max_columns", 30)
     print(df.to_string(index=False, float_format=lambda x: f"{x:.2f}"))
     print("* = nog aangesloten; als vertrek geldt het einde van het laden")
-    summarize(df, "Alle sessies")
     real = df[df["bron"] == "echt"]
-    if len(real) and len(real) < len(df):
+    split = bool(len(real)) and len(real) < len(df)
+    summarize(df, "Alle sessies", show_live=not split)
+    if split:
         summarize(real, "Alleen sessies met echte aansluittijden")
     if args.csv:
         df.to_csv(args.csv, index=False)

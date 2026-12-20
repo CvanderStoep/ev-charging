@@ -2,7 +2,8 @@ import pandas as pd
 import pytest
 
 from backtest import (ENERGY_TAX, assumed_window, continuous_profile, cost_direct, find_window, kwh_after,
-                      plug_windows, sessions, setting_departure, solar_kwh, split_sessions, without_netting)
+                      live_profile, plug_windows, sessions, setting_departure, solar_kwh, split_sessions,
+                      without_netting)
 
 TZ = "Europe/Amsterdam"
 
@@ -198,3 +199,29 @@ def test_session_with_solar_is_cheaper_without_netting():
     row = df.iloc[0]
     assert row["zon_Z"] == pytest.approx(6.0)
     assert row["zaptec"] == pytest.approx(6 * 0.30)  # alleen gemiste teruglevering, geen belasting
+
+
+def test_live_profile_holds_last_decision_max_10_minutes():
+    u = lambda t: ts(t).tz_convert("UTC")
+    would = pd.Series([0.0, 3.5, 3.5], index=[u("2026-12-08 01:00"), u("2026-12-08 01:05"), u("2026-12-08 01:10")])
+    prof = live_profile(would, u("2026-12-08 01:00"), u("2026-12-08 02:00"))
+    # 01:05-01:20 op 3,5 kW (laatste beslissing 01:10 geldt nog 10 minuten), daarna 0
+    assert prof.sum() / 1000 / 60 == pytest.approx(3.5 * 15 / 60)
+    assert live_profile(would, u("2026-12-09 01:00"), u("2026-12-09 02:00")) is None
+
+
+def test_session_with_live_b_start_and_live_a():
+    power, prices = make_data()
+    u = lambda t: ts(t).tz_convert("UTC")
+    windows = [(u("2026-11-28 18:00"), u("2026-11-29 10:00"))]
+    # B koos live een blok vanaf 02:00; A zou live van 02:00 tot 05:00 laden op 2 kW
+    b_start = pd.Series([u("2026-11-29 02:00").timestamp()], index=[u("2026-11-28 18:05")])
+    a_times = pd.date_range(u("2026-11-28 18:00"), u("2026-11-29 10:00"), freq="5min", inclusive="left")
+    a_live = pd.Series([2.0 if u("2026-11-29 02:00") <= t < u("2026-11-29 05:00") else 0.0 for t in a_times],
+                       index=a_times)
+    df = sessions(power, prices, 17, 7, windows=windows, live_a=a_live, live_b_start=b_start)
+    row = df.iloc[0]
+    assert row["Bl_start"] == "29-11 02:00"
+    assert row["B_live"] == pytest.approx(6 * (0.10 + ENERGY_TAX))  # 02-05 uur, 2 kW
+    assert row["kWh_Al"] == pytest.approx(6.0)
+    assert row["A_live"] == pytest.approx(6 * (0.10 + ENERGY_TAX))
