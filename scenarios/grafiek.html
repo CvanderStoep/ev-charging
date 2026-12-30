@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laadscenario's</title>
+<style>
+:root{color-scheme:light;--vlak:#fff;--tekst:#191919;--zacht:#666;--lijn:#e2e2e2;--rust:#f1f1f1;--blauw:#257de0;--grijs:#a3a3a3;--oranje:#f47230}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--vlak:#191919;--tekst:#efefef;--zacht:#9c9c9c;--lijn:#363636;--rust:#262626;--blauw:#338ced;--grijs:#777;--oranje:#e76624}}
+*{box-sizing:border-box}
+body{margin:0 auto;padding:28px 24px 48px;max-width:1280px;background:var(--vlak);color:var(--tekst);font:15px/1.45 system-ui,sans-serif}
+h1{font-size:24px;margin:0 0 4px}h2{font-size:17px;margin:36px 0 4px}p{margin:0 0 12px;color:var(--zacht);max-width:80ch}
+.schuif{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:820px}
+th{font-weight:500;color:var(--zacht);text-align:left;font-size:13px;padding:6px 14px 6px 0;border-bottom:1px solid var(--lijn)}
+td{padding:8px 14px 8px 0;border-bottom:1px solid var(--lijn);vertical-align:middle}
+td.naam{width:30%}td.naam small{display:block;color:var(--zacht);font-size:12.5px;line-height:1.35}
+.staaf{display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+.staaf i{display:block;height:12px;border-radius:0 4px 4px 0;background:var(--blauw);min-width:1px}
+.ijk .staaf i{background:var(--grijs)}
+.staaf span{white-space:nowrap}
+td.getal{font-variant-numeric:tabular-nums;white-space:nowrap}
+.knoppen{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 12px}
+button{font:inherit;color:inherit;background:var(--rust);border:1px solid var(--lijn);border-radius:6px;padding:5px 12px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}button[aria-pressed=true]{border-color:var(--blauw)}
+button:focus-visible{outline:2px solid var(--blauw);outline-offset:2px}
+#periode{color:var(--zacht);margin-left:4px}
+.sleutel{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--zacht);margin:0 0 6px}
+.sleutel i{display:inline-block;width:14px;height:10px;margin-right:6px;border-radius:2px}
+#beeld{position:relative}svg{display:block;width:100%}svg text{fill:var(--zacht);font-size:12px}svg text.n{fill:var(--tekst);font-size:13px}
+#tip{position:absolute;pointer-events:none;background:var(--vlak);border:1px solid var(--lijn);border-radius:8px;padding:8px 10px;font-size:13px;box-shadow:0 4px 16px #0003;display:none;white-space:nowrap;z-index:2}
+#tip div{display:flex;justify-content:space-between;gap:18px;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<h1>Laadscenario's</h1>
+<p>{{KOP}}</p>
+
+<h2>Vergelijking</h2>
+<p>Kosten zonder salderen, voor dezelfde hoeveelheid kWh. Grijs is de vergelijking: wat er echt gebeurde (zaptec) en alles vooraf geweten (ideaal).</p>
+<div class="schuif"><table><thead><tr><th>Scenario</th><th id="hk">Kosten</th><th>Uit eigen zon</th><th>Gemiddeld vol bij vertrek</th><th>Laagste stand bij thuiskomst</th></tr></thead><tbody id="rijen"></tbody></table></div>
+
+<h2>Wanneer laadt de auto?</h2>
+<p>Boven de prijs per uur inclusief energiebelasting ({{BELASTING}} euro per kWh), daaronder per scenario het laadvermogen.</p>
+<div class="knoppen"><button id="terug" aria-label="Week terug">←</button><button id="verder" aria-label="Week verder">→</button><button id="alles" aria-pressed="false">Hele periode</button><span id="periode"></span></div>
+<div class="sleutel"><span><i style="background:var(--blauw)"></i>laden</span><span><i style="background:var(--grijs)"></i>laden (vergelijking)</span><span><i style="background:var(--rust);outline:1px solid var(--lijn)"></i>aangesloten</span></div>
+<div id="beeld"><svg id="svg" role="img" aria-label="Stroomprijs en laadmomenten per scenario"></svg><div id="tip"></div></div>
+
+<script id="g" type="application/json">{{GEGEVENS}}</script>
+<script>
+const G=JSON.parse(document.getElementById('g').textContent),S=G.scenarios,$=i=>document.getElementById(i),TZ='Europe/Amsterdam';
+const nl=(x,d)=>x.toLocaleString('nl-NL',{minimumFractionDigits:d,maximumFractionDigits:d});
+const t=i=>new Date(G.start+i*3e5),fmt=o=>{const f=new Intl.DateTimeFormat('nl-NL',{timeZone:TZ,...o});return i=>f.format(t(i))};
+const dag=fmt({weekday:'short',day:'numeric',month:'short'}),kort=fmt({day:'numeric',month:'short'}),vol=fmt({weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+const ijk=S.find(s=>s.naam==='zaptec')||S[0],maxK=Math.max(...S.map(s=>s.kosten||0));
+$('hk').textContent='Kosten (verschil met '+ijk.naam+')';
+const staaf=(w,txt)=>{const d=document.createElement('div'),i=document.createElement('i'),s=document.createElement('span');d.className='staaf';i.style.width=Math.max(0,w)*110+'px';s.textContent=txt;d.append(i,s);return d};
+for(const s of S){const r=$('rijen').insertRow();if(s.ijk)r.className='ijk';
+ const n=r.insertCell();n.className='naam';n.textContent=s.naam;const u=document.createElement('small');u.textContent=s.uitleg;n.append(u);
+ const v=s.verschil;r.insertCell().append(s.kosten==null||isNaN(s.kosten)?'–':staaf(s.kosten/maxK,'€ '+nl(s.kosten,2)+(s===ijk?'':'  ('+(v<0?'−':'+')+nl(Math.abs(v),2)+')')));
+ r.insertCell().append(staaf(s.zon/100,nl(s.zon,0)+'%'));r.insertCell().append(staaf(s.vol/100,nl(s.vol,0)+'%'));
+ const l=r.insertCell();l.className='getal';l.textContent=s.leeg?'⚠ kan niet: accu zou leeg zijn':s.laagste+'%'}
+
+const L=130,R=14,PH=130,RH=30,svg=$('svg'),NS='http://www.w3.org/2000/svg';
+const weken=Math.ceil(G.dagen.length/7);let week=0,heel=G.dagen.length<=7,a=0,b=G.n,x=i=>0,W=0,kruis;
+const el=(n,o,txt)=>{const e=document.createElementNS(NS,n);for(const k in o)e.setAttribute(k,o[k]);if(txt!=null)e.textContent=txt;svg.append(e);return e};
+function teken(){
+ const D=G.dagen;[a,b]=heel?[0,G.n]:[D[Math.max(0,D.length-7*(week+1))],week?D[D.length-7*week]:G.n];
+ W=$('beeld').clientWidth;const top=20,H=top+PH+26+S.length*RH+24,breed=W-L-R;x=i=>L+(i-a)/(b-a)*breed;
+ svg.replaceChildren();svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.setAttribute('height',H);
+ const pr=G.prijs.map((p,k)=>[p[0],G.prijs[k+1]?.[0]??G.n,p[1]]).filter(p=>p[1]>a&&p[0]<b&&p[2]!=null);
+ const hi=Math.max(.1,...pr.map(p=>p[2])),lo=Math.min(0,...pr.map(p=>p[2])),st=hi-lo>.45?.2:.1,mx=Math.ceil(hi/st-1e-9)*st,mn=Math.floor(lo/st+1e-9)*st,y=v=>top+PH-(v-mn)/(mx-mn)*PH;
+ for(let k=Math.round(mn/st);k<=Math.round(mx/st);k++){const v=k*st;el('line',{x1:L,x2:W-R,y1:y(v),y2:y(v),stroke:'var(--lijn)'});el('text',{x:L-8,y:y(v)+4,'text-anchor':'end'},nl(v,2))}
+ el('text',{x:0,y:top+4,class:'n'},'Prijs');el('text',{x:0,y:top+20},'€/kWh');
+ let d='',vorig=null;for(const p of pr){const x0=x(Math.max(a,p[0])),x1=x(Math.min(b,p[1]));d+=(vorig===p[0]?'L':'M')+x0+' '+y(p[2])+'L'+x1+' '+y(p[2]);vorig=p[1]}
+ el('path',{d,fill:'none',stroke:'var(--oranje)','stroke-width':D.length>20&&heel?1:2,'stroke-linejoin':'round'});
+ const y0=top+PH+26;
+ S.forEach((s,k)=>{const yy=y0+k*RH;el('text',{x:0,y:yy+RH/2+3,class:'n'},s.naam.length>17?s.naam.slice(0,16)+'…':s.naam);
+  for(const q of G.beurten)if(q[1]>a&&q[0]<b)el('rect',{x:x(Math.max(a,q[0])),width:Math.max(1,x(Math.min(b,q[1]))-x(Math.max(a,q[0]))),y:yy+3,height:RH-6,fill:'var(--rust)'});
+  for(const q of s.laden)if(q[1]>a&&q[0]<b){const h=Math.max(2,Math.min(1,q[2]/3.7)*(RH-6));el('rect',{x:x(Math.max(a,q[0])),width:Math.max(.8,x(Math.min(b,q[1]))-x(Math.max(a,q[0]))),y:yy+RH-3-h,height:h,fill:s.ijk?'var(--grijs)':'var(--blauw)'})}});
+ const yE=y0+S.length*RH,zicht=D.filter(i=>i>=a&&i<b),stap=Math.ceil(zicht.length/(breed/(heel?60:90)));
+ zicht.forEach((i,k)=>{el('line',{x1:x(i),x2:x(i),y1:top,y2:yE,stroke:'var(--lijn)'});if(k%stap===0)el('text',{x:x(i)+3,y:yE+16},(heel?kort:dag)(i))});
+ kruis=el('line',{x1:0,x2:0,y1:top,y2:yE,stroke:'var(--zacht)',visibility:'hidden'});
+ $('periode').textContent=kort(a)+' t/m '+kort(b-1);$('terug').disabled=heel||week+1>=weken;$('verder').disabled=heel||week===0;$('alles').setAttribute('aria-pressed',heel)}
+svg.addEventListener('pointermove',e=>{const r=svg.getBoundingClientRect(),px=e.clientX-r.left;if(px<L||px>W-R){weg();return}
+ const i=Math.min(b-1,Math.max(a,Math.floor(a+(px-L)/(W-L-R)*(b-a))));kruis.setAttribute('x1',px);kruis.setAttribute('x2',px);kruis.setAttribute('visibility','visible');
+ const T=$('tip');T.replaceChildren();const rij=(p,q)=>{const d=document.createElement('div'),m=document.createElement('span'),n=document.createElement('b');m.textContent=p;n.textContent=q;d.append(m,n);T.append(d)};
+ const p=G.prijs.findLast(p=>p[0]<=i);rij(vol(i),p&&p[1]!=null?'€ '+nl(p[1],3):'–');
+ rij('Auto',G.beurten.some(q=>q[0]<=i&&i<q[1])?'aangesloten':'weg');
+ for(const s of S){const q=s.laden.find(q=>q[0]<=i&&i<q[1]);rij(s.naam,q?nl(q[2],1)+' kW':'–')}
+ T.style.display='block';const w=T.offsetWidth;T.style.left=(px+w+20>W?px-w-12:px+12)+'px';T.style.top='8px'});
+const weg=()=>{$('tip').style.display='none';kruis?.setAttribute('visibility','hidden')};svg.addEventListener('pointerleave',weg);
+$('terug').onclick=()=>{week++;teken()};$('verder').onclick=()=>{week--;teken()};$('alles').onclick=()=>{heel=!heel;teken()};
+addEventListener('resize',teken);teken();
+</script>
+</body>
+</html>

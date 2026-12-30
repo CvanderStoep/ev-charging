@@ -1,7 +1,7 @@
 [project]
 name = "ev-charging"
 version = "0.1.0"
-description = "Eigen laadalgoritme voor de Zaptec-laadpaal: laden in de goedkoopste uren tot vertrek"
+description = "Uurprijzen verzamelen en laadscenario's voor de auto doorrekenen"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
@@ -11,13 +11,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "pandas>=3.1.1",  # alleen voor backtest.py
-    "pytest>=8",
+    "pandas>=3.1.1",  # alleen voor scenarios/
 ]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["."]
 
 [tool.uv]
 package = false

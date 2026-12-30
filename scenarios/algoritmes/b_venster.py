@@ -5,16 +5,18 @@ genoeg is om 50 % van de accu te laden (21 kWh; bij 3,5 kW 6 uur). Vanaf het beg
 ook na die 50 %, tot de auto vol is. Zolang het blok nog niet begonnen is, mag het verschuiven als er nieuwe prijzen
 binnenkomen (die van morgen komen rond 13:00); is het begonnen, dan laadt hij door.
 
-Pure functies; main.py doet de I/O.
+Pure functies.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
-from .config import Config
-from .controller import CONNECTED, FINISHED, Inputs
-from .planner import Plan, PlannedSlot, PriceSlot
+from ev_charging.prices import PriceSlot
+
+from .a_zon_goedkoop import CONNECTED, FINISHED, Inputs
+from .instellingen import Config
+from .planner import Plan, PlannedSlot
 
 HOUR = timedelta(hours=1)
 
@@ -99,7 +101,7 @@ def window_hours(cfg: Config, power_kw: float) -> float:
 
 def plan_slots(choice: WindowChoice, now: datetime, horizon_end: datetime, power_kw: float,
                prices: list[PriceSlot]) -> tuple[PlannedSlot, ...]:
-    """Uurvakken van nu tot het eind van het venster, met het gekozen blok als 'laden' (voor Grafana)."""
+    """Uurvakken van nu tot het eind van het venster, met het gekozen blok als 'laden'."""
     now, horizon_end = _utc(now), _utc(horizon_end)
     out = []
     t = now.replace(minute=0, second=0, microsecond=0)
@@ -127,7 +129,7 @@ class BDecision:
     wanted_a: int | None
     window: WindowChoice | None
     plan: Plan | None
-    remaining_kwh: float = 0.0  # voor gedeelde code (would_kw e.d.)
+    remaining_kwh: float = 0.0
     solar_a: float | None = None
 
 
@@ -160,27 +162,3 @@ def decide_b(inp: Inputs, st: BState, cfg: Config) -> tuple[BDecision, BState]:
     if choice.start <= _utc(inp.now) + timedelta(seconds=60):
         return out(cfg.max_current_a, R_START, replace(st, started=True), choice, plan)
     return out(0, R_WAIT, st, choice, plan)
-
-
-def simulate_cost(plug_in: datetime, energy_kwh: float, power_kw: float, prices: list[PriceSlot],
-                  cfg: Config) -> tuple[float | None, datetime]:
-    """Backtest: wat had B gekost voor 'energy_kwh', bij bekende prijzen? Kiest het blok bij het inpluggen en laadt
-    vanaf het begin onafgebroken tot de energie binnen is. Geeft (kosten of None bij ontbrekende prijzen, start)."""
-    hours = window_hours(cfg, power_kw)
-    choice = choose_window(plug_in, plug_in, prices, hours, cfg.window_horizon_h)
-    slots = sorted((PriceSlot(_utc(p.start), _utc(p.end), p.price) for p in prices), key=lambda p: p.start)
-    t, remaining, cost = choice.start, energy_kwh, 0.0
-    while remaining > 1e-9:
-        nxt = t.replace(minute=0, second=0, microsecond=0) + HOUR
-        kwh = min(remaining, power_kw * (nxt - t) / HOUR)
-        p = _price_at(t, slots)
-        if p is None:
-            return None, choice.start
-        cost += kwh * p
-        remaining -= kwh
-        t = nxt
-    return cost, choice.start
-
-
-__all__ = ["BDecision", "BState", "WindowChoice", "block_cost", "choose_window", "decide_b", "plan_slots",
-           "simulate_cost", "window_hours"]

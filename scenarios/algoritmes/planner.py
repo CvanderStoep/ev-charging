@@ -1,6 +1,6 @@
 """Laadplanner: kies de goedkoopste uren tussen nu en het vertrek.
 
-Pure functies zonder I/O, zodat ze los te testen en te backtesten zijn.
+Pure functies zonder I/O, zodat scenario's ze kunnen naspelen.
 
 Alle tijden moeten tijdzone-bewust zijn. Intern wordt in UTC gerekend: in Python negeert het aftrekken van twee
 datetimes met dezelfde tzinfo de zomer-/wintertijdovergang, in UTC niet.
@@ -10,9 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from ev_charging.prices import PriceSlot
+
 HOUR = timedelta(hours=1)
 
-# Redenen (vast, zodat ze in InfluxDB/Grafana te filteren zijn)
+# Redenen
 REASON_DONE = "klaar"
 REASON_AFTER_DEPARTURE = "na vertrek"
 REASON_NO_PRICES = "geen prijzen"
@@ -22,17 +24,10 @@ REASON_WAIT = "wachten"
 
 
 @dataclass(frozen=True)
-class PriceSlot:
-    start: datetime
-    end: datetime
-    price: float  # EUR/kWh, marktprijs incl. btw
-
-
-@dataclass(frozen=True)
 class ChargeRequest:
     now: datetime
     departure: datetime
-    energy_needed_kwh: float  # al inclusief marge, zie energy.energy_needed_kwh
+    energy_needed_kwh: float  # al inclusief marge, dus kWh die er nog bij moeten
     charge_power_kw: float = 2.2  # gemeten laadvermogen
 
 

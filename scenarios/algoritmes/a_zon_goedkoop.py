@@ -1,6 +1,6 @@
-"""Beslissen wat de laadpaal moet doen: zon eerst, dan de goedkoopste uren, met hysterese.
+"""Algoritme A, beslissen wat de laadpaal zou moeten doen: zon eerst, dan de goedkoopste uren, met hysterese.
 
-decide() is een pure functie: dezelfde invoer en toestand geven dezelfde beslissing. main.py doet de I/O.
+decide() is een pure functie: dezelfde invoer en toestand geven dezelfde beslissing.
 """
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import math
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from .config import Config
-from .planner import ChargeRequest, Plan, PriceSlot, make_plan
+from ev_charging.prices import PriceSlot
+
+from .instellingen import Config
+from .planner import ChargeRequest, Plan, make_plan
 
 # Laadstatussen van Zaptec
 CONNECTED = ("connected_requesting", "connected_charging")
@@ -31,11 +33,11 @@ class Inputs:
     mode: str  # uit | slim | direct
     charger_mode: str | None
     session_kwh: float  # al geladen in deze sessie
-    needed_kwh: float  # benodigd voor de hele sessie, incl. marge (energy.energy_needed_kwh)
+    needed_kwh: float  # benodigd voor de hele sessie, incl. marge
     target_known: bool  # huidig % is ingevuld (dan geldt het doel-% ook voor zon)
     departure: datetime
     charge_power_kw: float  # verwacht vermogen bij volle stroom
-    avg_available_w: float | None  # gemiddeld beschikbaar voor de auto (solar.SampleWindow)
+    avg_available_w: float | None  # gemiddeld beschikbaar voor de auto
     voltage_v: float
     prices: list[PriceSlot]
 

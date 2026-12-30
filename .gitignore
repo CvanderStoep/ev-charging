@@ -15,5 +15,6 @@ wheels/
 # macOS
 .DS_Store
 
-# simulator: opgehaalde gegevens (o.a. wanneer de auto weg is); repo is openbaar
+# scenario's: opgehaalde gegevens en grafiek (o.a. wanneer de auto weg is); repo is openbaar
 .simcache/
+scenarios/uitvoer/

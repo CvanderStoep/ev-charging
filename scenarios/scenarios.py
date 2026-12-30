@@ -1,4 +1,4 @@
-"""Scenario's voor simulator.py: per stap van 5 minuten beslissen hoeveel ampère de auto krijgt (0 of 6-16).
+"""Hier definieer je de scenario's: per stap van 5 minuten beslissen hoeveel ampère de auto krijgt (0 of 6-16).
 
 Een scenario ziet alleen wat op dat moment bekend was (Moment). Nieuw scenario: maak een klasse met start() en
 stap(), en zet hem in SCENARIOS. Wat de auto nog nodig heeft is in het echt onbekend (de auto meldt geen
@@ -9,11 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from ev_charging.config import Config
-from ev_charging.controller import Inputs, State, decide
-from ev_charging.planner import PriceSlot
-from ev_charging.schedule import next_departure, parse_clock
-from ev_charging.window_algo import BState, decide_b
+from ev_charging.prices import PriceSlot
+
+from .algoritmes.a_zon_goedkoop import Inputs, State, decide
+from .algoritmes.b_venster import BState, decide_b
+from .algoritmes.instellingen import Config
+from .algoritmes.vertrek import next_departure, parse_clock
 
 
 @dataclass(frozen=True)
@@ -47,8 +48,8 @@ class Direct(Scenario):
 
 
 class A(Scenario):
-    """De echte code van algoritme A (controller.decide)."""
-    uitleg = "zon + goedkoopste uren, rekent op 15 kWh (zoals nu op de Pi)"
+    """Algoritme A (algoritmes/a_zon_goedkoop.py)."""
+    uitleg = "zon + goedkoopste uren, rekent op 15 kWh"
 
     def __init__(self, kwh: float = 15.0, vertrek: str = "08:00", weet: bool = False, vol_genoeg_pct: float = 100.0):
         self.kwh, self.vertrek, self.weet_behoefte = float(kwh), parse_clock(vertrek, "08:00"), bool(weet)
@@ -86,7 +87,7 @@ class ZonWint(A):
 
 
 class B(Scenario):
-    """De echte code van algoritme B (window_algo.decide_b)."""
+    """Algoritme B (algoritmes/b_venster.py)."""
     uitleg = "goedkoopste blok van 24 uur, dan doorladen tot vol (geen invoer)"
 
     def __init__(self, blok_pct: float = 50.0):

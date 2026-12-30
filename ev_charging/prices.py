@@ -2,15 +2,22 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .config import TZ
 from .ha import HAClient, HAError
-from .planner import PriceSlot
 
 log = logging.getLogger(__name__)
 AMS = ZoneInfo(TZ)
+
+
+@dataclass(frozen=True)
+class PriceSlot:
+    start: datetime
+    end: datetime
+    price: float  # EUR/kWh, marktprijs incl. btw
 
 
 def _parse_ts(s: str) -> datetime:
@@ -81,7 +88,7 @@ class PriceCache:
             self.slots, self.fetched_at = slots, now
             self.version += 1
         except HAError as e:
-            # oude prijzen houden; de planner valt terug op 'geen prijzen' als ze verlopen zijn
+            # oude prijzen houden; InfluxDB houdt wat er al stond
             log.warning("prijzen ophalen mislukt: %s", e)
             self.fetched_at = now - timedelta(minutes=45)  # over ~15 min opnieuw proberen
         return self.slots

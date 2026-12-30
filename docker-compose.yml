@@ -1,7 +1,6 @@
 name: ev-charging
-# Eigen laadalgoritme voor de Zaptec-laadpaal. Draait op het Docker-netwerk ha_network (vindt homeassistant en
-# influxdb op containernaam). Secrets (HA_TOKEN, INFLUX_TOKEN) staan in .env.
-# DRY_RUN staat standaard aan: er wordt dan niets naar de laadpaal gestuurd.
+# Haalt de uurprijzen op via Home Assistant en schrijft ze naar InfluxDB; stuurt niets aan. Draait op het
+# Docker-netwerk ha_network (vindt homeassistant en influxdb op containernaam). Secrets staan in .env.
 
 services:
   ev-charging:
@@ -14,8 +13,6 @@ services:
       # containernamen op ha_network; overschrijven de localhost/IP-waarden uit .env
       HA_URL: http://homeassistant:8123
       INFLUX_URL: http://influxdb:8086
-      DRY_RUN: ${DRY_RUN:-true}
-      HA_WRITE: ${HA_WRITE:-false}
     logging:
       driver: json-file
       options:

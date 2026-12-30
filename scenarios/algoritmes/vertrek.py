@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .config import TZ
+from ev_charging.config import TZ
 
 AMS = ZoneInfo(TZ)
 
