@@ -35,6 +35,7 @@ uv run python -m scenarios.simulator                  # alle scenario's, opent d
 uv run python -m scenarios.simulator --van 2026-12-06 --tot 2026-12-13
 uv run python -m scenarios.simulator --scenario B --scenario "A:kwh=8,vertrek=17:00"
 uv run python -m scenarios.simulator --voorjaar --van 2026-04-01 --tot 2026-06-01   # echte zon, aangenomen ritten
+uv run python -m scenarios.simulator --jaar           # tabel met de kosten per maand
 ```
 
 | Bestand | |
@@ -45,6 +46,10 @@ uv run python -m scenarios.simulator --voorjaar --van 2026-04-01 --tot 2026-06-0
 | `gegevens.py` | leest de Mac-kopie van InfluxDB (weigert de Pi) |
 | `algoritmes/` | algoritme A (zon, dan goedkoopste uren) en B (24-uursvenster) |
 
+- `--jaar` toont een tabel met de kosten per maand over de laatste 12 hele maanden, standaard voor `Z_08`, `Z_15` en
+  `Z_17`. Zon en prijzen zijn echt; de ritten en het huisverbruik zijn het patroon van december.
+- `Z_08`, `Z_15` en `Z_17` bootsen Eco Mode van Zaptec na (15 kWh, 16 A, vertrek 08:00, 15:00 of 17:00); `zaptec` is wat er echt
+  gebeurde. Andere instelling: `--scenario "Z_08:kwh=20,vertrek=07:00"`.
 - **Nieuwere gegevens**: maak een backup van de Pi en zet hem terug op de Mac (scripts in `monitoring/`). De simulator
   meldt tot wanneer de kopie loopt en haalt alles vanzelf opnieuw op als die vernieuwd is.
 - Echte aansluittijden zijn er sinds 28-11-2026. De auto meldt zijn laadniveau niet; het verbruik per rit is geschat uit

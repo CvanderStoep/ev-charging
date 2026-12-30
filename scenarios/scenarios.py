@@ -6,13 +6,14 @@ laadniveau); alleen scenario's met weet_behoefte = True krijgen dat te zien, als
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from ev_charging.prices import PriceSlot
 
 from .algoritmes.a_zon_goedkoop import Inputs, State, decide
-from .algoritmes.b_venster import BState, decide_b
+from .algoritmes.b_venster import BState, choose_window, decide_b
 from .algoritmes.instellingen import Config
 from .algoritmes.vertrek import next_departure, parse_clock
 
@@ -106,6 +107,37 @@ class B(Scenario):
         return dec.current_a or 0
 
 
+class ZaptecEco(Scenario):
+    """Nabootsing van Eco Mode in de Zaptec-app: kWh-doel / maximale laadsnelheid, naar boven afgerond, is het aantal
+    uren; het goedkoopste aaneengesloten blok voor de vertrektijd. Is de auto dan niet vol, dan laadt hij door."""
+
+    def __init__(self, vertrek: str = "08:00", kwh: float = 15.0, ampere: float = 16.0):
+        self.vertrek = parse_clock(vertrek, "08:00")
+        self.uren = max(1, math.ceil(float(kwh) / (float(ampere) * 0.230)))
+        self.ampere = int(float(ampere))
+        self.uitleg = f"Zaptec Eco Mode nagebootst: goedkoopste {self.uren} uur voor {vertrek}, dan doorladen tot vol"
+
+    def start(self):
+        self.begonnen = False
+
+    def stap(self, m):
+        if not self.begonnen:
+            venster = (next_departure(m.plug_in, self.vertrek) - m.plug_in) / timedelta(hours=1)
+            blok = choose_window(m.plug_in, m.now, m.prijzen, self.uren, venster)
+            self.begonnen = blok.start <= m.now
+        return self.ampere if self.begonnen else 0
+
+
+class ZaptecEco15(ZaptecEco):
+    def __init__(self, vertrek: str = "15:00", kwh: float = 15.0, ampere: float = 16.0):
+        super().__init__(vertrek, kwh, ampere)
+
+
+class ZaptecEco17(ZaptecEco):
+    def __init__(self, vertrek: str = "17:00", kwh: float = 15.0, ampere: float = 16.0):
+        super().__init__(vertrek, kwh, ampere)
+
+
 class Prijsgrens(Scenario):
     uitleg = "laden zolang de prijs bij de laagste 30 % van de afgelopen week hoort, plus zon (geen invoer)"
 
@@ -138,7 +170,8 @@ class Combi(Scenario):
 
 
 SCENARIOS: dict[str, type[Scenario]] = {
-    "direct": Direct, "A": A, "A_weet": AWeet, "B": B, "C_zon": ZonWint, "D_prijs": Prijsgrens, "E_combi": Combi,
+    "direct": Direct, "Z_08": ZaptecEco, "Z_15": ZaptecEco15, "Z_17": ZaptecEco17, "A": A, "A_weet": AWeet,
+    "B": B, "C_zon": ZonWint, "D_prijs": Prijsgrens, "E_combi": Combi,
 }
 
 

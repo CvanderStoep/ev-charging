@@ -3,6 +3,7 @@
     uv run python -m scenarios.simulator                                  # alles wat er aan echte gegevens is
     uv run python -m scenarios.simulator --van 2026-12-06 --tot 2026-12-13
     uv run python -m scenarios.simulator --voorjaar --van 2026-04-01 --tot 2026-06-01
+    uv run python -m scenarios.simulator --jaar                           # tabel: kosten per maand, 12 hele maanden
     uv run python -m scenarios.simulator --scenario B --scenario "A:kwh=8,vertrek=17:00"
 
 Toont een tabel en opent de grafiek (scenarios/uitvoer/scenarios.html). Er wordt nergens iets gestuurd.
@@ -10,6 +11,8 @@ Toont een tabel en opent de grafiek (scenarios/uitvoer/scenarios.html). Er wordt
 Gewoon:    echte prijzen, zon, huisverbruik en aansluittijden.
 Voorjaar:  echte zon en echte prijzen van die periode; huisverbruik, aansluittijden en kilometers zijn AANGENOMEN
            (het patroon van 29-11 t/m 19-12-2026, per week herhaald), want die meten we pas sinds november 2026.
+Jaar:      rekent als voorjaar, over de laatste 12 hele maanden; toont alleen een tabel (standaard Zaptec met vertrek
+           08:00, 15:00 en 17:00) en laat de grafiek ongemoeid.
 
 Rekenwijze
 - Stappen van 5 minuten. Kosten = energierekening met auto min zonder auto, zonder salderen: afname kost marktprijs +
@@ -58,7 +61,9 @@ class Uitkomst:
     rest_kwh: float = 0.0
     tekorten: list[float] = field(default_factory=list)  # bij elk vertrek
     laagste: float = 0.0  # grootste tekort bij thuiskomst
+    leeg: int = 0  # zo vaak zou de accu bij thuiskomst leeg zijn geweest
     auto_w: np.ndarray | None = None  # laadvermogen per stap
+    kosten_stap: np.ndarray | None = None  # EUR per stap
 
     @property
     def totaal(self) -> float:
@@ -133,6 +138,7 @@ def simuleer(w: Wereld, naam: str) -> Uitkomst:
     for b in w.beurten:
         tekort += b.rit_kwh
         uit.laagste = max(uit.laagste, tekort)
+        uit.leeg += tekort > ACCU_KWH
         i0, i1 = tijd.searchsorted(b.van.ceil("5min")), tijd.searchsorted(b.tot.floor("5min"))
         if naam == "zaptec":
             # het gemeten deel valt soms net naast de afgeronde grens
@@ -161,7 +167,8 @@ def simuleer(w: Wereld, naam: str) -> Uitkomst:
 
     net = basis if accu is None else basis + accu
     uit.kwh = float(auto.sum() / 1000 * uur)
-    uit.kosten = float((kosten_eur(net + auto, prijs) - kosten_eur(net, prijs)).sum())
+    uit.kosten_stap = kosten_eur(net + auto, prijs) - kosten_eur(net, prijs)
+    uit.kosten = float(uit.kosten_stap.sum())
     uit.zon_kwh = float(np.minimum(auto, np.clip(-net, 0, None)).sum() / 1000 * uur)
     uit.rest_kwh = float(tekort)
     uit.auto_w = auto
@@ -186,32 +193,64 @@ def tabel(uitkomsten: list[Uitkomst]) -> str:
     return "\n".join(r)
 
 
+MAANDEN = ("jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec")
+
+
+def maandtabel(uitkomsten: list[Uitkomst], tijd: pd.DatetimeIndex) -> str:
+    """Kosten per maand (rijen) en per scenario (kolommen); * = goedkoopste van die maand."""
+    maand = tijd.tz_convert(TZ).tz_localize(None).to_period("M")
+    k = pd.DataFrame({u.naam: pd.Series(u.kosten_stap, index=tijd).groupby(maand).sum() for u in uitkomsten})
+    breed = max(12, *(len(n) + 3 for n in k.columns))
+
+    def rij(kop, waarden):
+        laagst = min(waarden)
+        return f"{kop:12}" + "".join(f"{f'{x:.2f}' + ('*' if x == laagst else ' '):>{breed}}" for x in waarden)
+
+    r = [f"{'maand':12}" + "".join(f"{n + ' ':>{breed}}" for n in k.columns)]
+    r += [rij(f"{MAANDEN[m.month - 1]} {m.year}", list(w)) for m, w in zip(k.index, k.to_numpy())]
+    r += ["-" * len(r[0]), rij("totaal", list(k.sum()))]
+    r += [f"{'accu leeg':12}" + "".join(f"{f'{u.leeg}x ':>{breed}}" for u in uitkomsten), "",
+          "kosten in euro, zonder salderen, incl. energiebelasting; * = goedkoopste",
+          "accu leeg = zo vaak zou de accu bij thuiskomst leeg zijn geweest (die kosten zijn dus niet zomaar haalbaar)"]
+    r += [f"let op: {u.naam} laadde aan het eind nog {u.rest_kwh:.0f} kWh te weinig" for u in uitkomsten if u.rest_kwh > 1]
+    return "\n".join(r + [""] + [f"  {u.naam:22} {u.uitleg}" for u in uitkomsten])
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--van", help="eerste dag (JJJJ-MM-DD)")
     ap.add_argument("--tot", help="dag na de laatste dag")
     ap.add_argument("--voorjaar", action="store_true", help="zon en prijzen van --van/--tot, aansluitpatroon van december")
-    ap.add_argument("--scenario", action="append", help=f"herhaalbaar; {', '.join(SCENARIOS)} (standaard allemaal)")
-    ap.add_argument("--accu", choices=("negeren", "gemeten"), default="negeren", help="thuisbatterij (niet bij --voorjaar)")
+    ap.add_argument("--jaar", action="store_true", help="tabel met de kosten per maand (standaard de laatste 12 hele maanden)")
+    ap.add_argument("--scenario", action="append", help=f"herhaalbaar; {', '.join(SCENARIOS)} (standaard allemaal, bij --jaar Z_08, Z_15 en Z_17)")
+    ap.add_argument("--accu", choices=("negeren", "gemeten"), default="negeren", help="thuisbatterij (niet bij --voorjaar of --jaar)")
     ap.add_argument("--vers", action="store_true", help="alles opnieuw ophalen (gaat vanzelf als de Mac-kopie nieuwer is)")
     ap.add_argument("--niet-openen", action="store_true", help="de grafiek wel maken, maar niet openen")
     args = ap.parse_args(argv)
-    namen = args.scenario or list(SCENARIOS)
+    aangenomen = args.voorjaar or args.jaar  # ritten en huisverbruik van december
+    namen = args.scenario or (["Z_08", "Z_15", "Z_17"] if args.jaar else list(SCENARIOS))
     try:
         for n in namen:
             maak(n)
     except ValueError as e:
         ap.error(str(e))
-    if args.voorjaar and args.accu == "gemeten":
-        ap.error("--accu gemeten kan niet samen met --voorjaar")
+    if aangenomen and args.accu == "gemeten":
+        ap.error("--accu gemeten kan niet samen met --voorjaar of --jaar")
     if args.vers and CACHE.exists():
         for f in (*CACHE.glob("*.csv"), *CACHE.glob("kopie.txt")):
             f.unlink()
 
     laatste = kopie_tot()
     print(f"De Mac-kopie loopt tot {laatste.tz_convert(TZ):%d-%m-%Y %H:%M}.")
-    van = pd.Timestamp(args.van or ("2026-04-01" if args.voorjaar else "2026-11-28"), tz=TZ)
-    tot = pd.Timestamp(args.tot, tz=TZ) if args.tot else pd.Timestamp("2026-06-01", tz=TZ) if args.voorjaar else laatste
+    if args.jaar:
+        maand1 = laatste.tz_convert(TZ).tz_localize(None).to_period("M").start_time  # begin van de lopende maand
+        std_van, std_tot = maand1 - pd.DateOffset(years=1), maand1
+    elif args.voorjaar:
+        std_van, std_tot = "2026-04-01", "2026-06-01"
+    else:
+        std_van, std_tot = "2026-11-28", None
+    van = pd.Timestamp(args.van or std_van, tz=TZ)
+    tot = pd.Timestamp(args.tot or std_tot, tz=TZ) if args.tot or std_tot is not None else laatste
     if tot <= van:
         ap.error("--tot moet na --van liggen")
     if tot > laatste:
@@ -221,17 +260,20 @@ def main(argv=None) -> int:
         if tot <= van:
             return 1
 
-    w = voorjaars_wereld(van, tot, laatste) if args.voorjaar else echte_wereld(van, tot, laatste, args.accu == "gemeten")
+    w = voorjaars_wereld(van, tot, laatste) if aangenomen else echte_wereld(van, tot, laatste, args.accu == "gemeten")
     if not w.beurten:
         print("Geen aansluitingen in deze periode.")
         return 1
-    alles = ([] if args.voorjaar else ["zaptec"]) + namen + ["ideaal"]
+    alles = namen if args.jaar else ([] if args.voorjaar else ["zaptec"]) + namen + ["ideaal"]
     with ProcessPoolExecutor(max_workers=min(4, len(alles))) as pool:
         uit = list(pool.map(simuleer, [w] * len(alles), alles))
     eind = w.basis_w.index[-1].tz_convert(TZ)
     kop = (f"{van:%d-%m-%Y} t/m {eind:%d-%m-%Y}: {len(w.beurten)} keer aangesloten, "
            f"{sum(b.rit_kwh for b in w.beurten):.0f} kWh verreden"
-           + (" (zon en prijzen echt, aansluitpatroon AANGENOMEN)" if args.voorjaar else ""))
+           + (" (zon en prijzen echt, aansluitpatroon AANGENOMEN)" if aangenomen else ""))
+    if args.jaar:
+        print(f"\n{kop}\n\n{maandtabel(uit, w.basis_w.index)}")
+        return 0
     print(f"\n{kop}\n\n{tabel(uit)}")
     pad = schrijf_grafiek(uit, w, kop, ACCU_KWH, ENERGY_TAX)
     print(f"\nGrafiek: {pad}")
