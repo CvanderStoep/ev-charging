@@ -121,3 +121,19 @@ Aansluit- en vertrektijd zijn een aanname (`assumed_window`): laden dat 's avond
 aangesloten om `--plug-in`; laden dat overdag begint → aangesloten op dat moment. Een te ruim venster geeft ons
 algoritme een te gunstig beeld. Sinds 2026-11-28 exporteert HA `sensor.marielle_van_ooi_charger_mode`
 (field `state`); daarmee kan de backtest later echte aansluittijden gebruiken.
+
+## Simulator
+
+`simulator.py` speelt een periode opnieuw af in stappen van 5 minuten en vergelijkt scenario's (`scenarios.py`) op
+kosten zonder salderen, aandeel eigen zon en hoe vol de auto bij vertrek is. A en B draaien daarin met dezelfde code
+als de container. Een scenario ziet alleen wat toen bekend was (prijzen van morgen pas vanaf 13:00).
+
+```bash
+uv run python simulator.py                                             # echte periode
+uv run python simulator.py --voorjaar --van 2026-04-01 --tot 2026-06-01  # echte zon en prijzen, aangenomen ritten
+uv run python simulator.py --scenario B --scenario "A:kwh=8,vertrek=17:00" --scenario E_combi:minimum_pct=60
+```
+
+Nieuw scenario: een klasse met `stap(moment) -> ampère` in `scenarios.py`, en een regel in `SCENARIOS`. Draait op de
+Mac-kopie van InfluxDB; oude prijzen komen via Home Assistant (alleen lezen). Opgehaalde gegevens staan in
+`.simcache/` (niet in git); `--vers` haalt ze opnieuw op. Aannames en beperkingen staan bovenin `simulator.py`.
